@@ -1,0 +1,27 @@
+# Secrets & local machine configuration (NEVER commit!)
+config/api_keys.json
+config/settings.json
+config/*.orig.json
+*.key
+*.pem
+.env
+
+# Python virtual environments & bytecode
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Runtime caches, logs & temporary verification screenshots
+cache/
+*.log
+*.pid
+*.tmp
+verify_*.png
+verify_*.json
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini

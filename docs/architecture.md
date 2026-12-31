@@ -1,0 +1,92 @@
+# LuminaDesk 三平台系統架構設計（Windows / macOS / Linux）
+
+LuminaDesk 的核心設計原則是 **「演算法共核（Shared Core）＋ 各平台原生 GPU 渲染殼（Native Shell）」**，以確保三大桌面作業系統都能達到原生 16-bit HDR 色彩準確度、極低常駐資源消耗（< 1% GPU / 零 WebView 負擔）以及 100% 相容系統原生桌面圖示與右鍵互動。
+
+---
+
+## 1. 整體架構圖
+
+```mermaid
+flowchart TB
+    subgraph Core["Shared Core（跨平台演算法與資料契約）"]
+        C1["MediaLibrary & 1–5 張雜誌拼貼求解 + 64-bit dHash"]
+        C2["空間漸層控制點（Spatial RBF Anchors）+ Material You WCAG AA"]
+        C3["EXIF / 反地理編碼快取 / 氣象 (Open-Meteo, CWA, MOENV) / 警戒遲滯"]
+        C4["Canonical Contract: state.json + frame_<monitor>.json + ctrl/"]
+    end
+
+    subgraph Win["Windows 11 Native Shell（已完成）"]
+        W1["Win32 Progman Z-Order Host\nSHELLDLL_DefView(Z=0) > LuminaDeskHost(Z=1..N) > WorkerW"]
+        W2["D3D11 SwapChain (scRGB 16F / sRGB 8-bit)\nper-monitor SDRWhiteLevel 校準 + Apple HEIC Gain Map"]
+        W3["HLSL Shader: Dual-Kawase + Apple Liquid Glass + 240Hz 彈簧物理"]
+        W4["Windows Media Foundation (NV12 硬解) / FFmpeg 動態影片"]
+        W5["PDH + nvml.dll + PawnIO (WHQL) + WinRT SMTC (UTF-8 Base64)"]
+    end
+
+    subgraph Mac["macOS 15+ Native Shell（規劃中）"]
+        M1["AppKit NSWindow (.desktopWindow + 1)\n多螢幕獨立綁定 + 空白處點擊穿透"]
+        M2["CAMetalLayer (rgba16Float EDR)\nCoreImage .expandToHDR 原生解 HEIC Gain Map"]
+        M3["Metal Shader: 移植自 luminadesk.hlsl\n完全一致的 Liquid Glass 與空間漸層公式"]
+        M4["AVPlayerLayer (VideoToolbox HDR 硬解 + 原生圓角)"]
+        M5["Darwin Host API + IOReport (免 sudo) + PhotoKit + AppleScript"]
+    end
+
+    subgraph Lin["Linux Native Shell（規劃中）"]
+        L1["Wayland wlr-layer-shell (background) / X11 _NET_WM_WINDOW_TYPE_DESKTOP"]
+        L2["OpenGL 4.5 / Vulkan (scRGB / HDR WSI) + libheif"]
+        L3["GLSL Shader: 移植自 luminadesk.hlsl"]
+        L4["GStreamer / libmpv 硬解動態影片"]
+        L5["/proc + sysfs hwmon + libnvidia-ml + MPRIS D-Bus"]
+    end
+
+    Core --> Win
+    Core --> Mac
+    Core --> Lin
+```
+
+---
+
+## 2. 三平台共享 JSON 資料契約
+
+所有原生 GPU 渲染殼只需要讀取本機快取目錄中的兩類原子寫入 JSON 檔，即可無縫共用同一個核心後端：
+
+### 2.1 `state.json`（1Hz 系統與氣象遙測）
+```json
+{
+  "updated_at": 1798682935.7,
+  "cpu": 18.4,
+  "gpu": { "percent": 24.0, "celsius": 46.0, "vram_used": 1820000000, "vram_total": 8589934592, "vram_percent": 21.2 },
+  "ram": { "used": 10400000000, "total": 34259927040, "percent": 30.4 },
+  "temperature": { "celsius": 51.2, "label": "Tctl", "source": "pawnio_bridge", "clock_ghz": 4.15 },
+  "network": { "interface": "Ethernet", "up": true, "rx": 1480000.0, "tx": 264000.0 },
+  "alerts": { "cpu": "normal", "ram": "normal", "temperature": "normal" },
+  "weather": { "temperature": 21.5, "feels": 20.8, "humidity": 68.0, "aqi": 42.0, "pm25": 14.5 }
+}
+```
+
+### 2.2 `frame_<monitor>.json`（每顆螢幕獨立的拼貼、漸層控制點與主題）
+- `layout_mode`: `"hud_and_gallery"`（左側 480×944 HUD + 右側拼貼）或 `"gallery_only"`（`hud_rect = [0, 0, 0, 0]`、`scrim_max_alpha = 0.0` 全幅無留白）。
+- `gradient.anchors`: 最多 8 個調和色彩錨點 `{x, y, r, g, b, w}`，直接送入 GPU Fragment/Pixel Shader 在 16-bit 浮點緩衝區即時烘焙，避免寫入大型 PNG 並徹底消除 OLED 暗部色階。
+- `items[]`: 每張照片的實體像素座標 `slot_phys`、`colorspace`（`display_p3` / `srgb`）、`base_rgba_path` 與可選的 `gainmap_path`（8-bit Apple HDR Gain Map）。
+
+---
+
+## 3. HDR 與混搭螢幕亮度校準規範
+
+不同作業系統的 HDR 參考白定義不同，原生渲染殼必須嚴格遵守：
+
+- **Windows 11 (`scRGB 16F`, `DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709`)**：
+  - 數值 `1.0` 固定代表 **80 nits**，而非使用者的 SDR 白點。
+  - 必須透過 `DisplayConfigGetDeviceInfo(DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL)` 取得該螢幕專屬的 `sdr_white_nits`（例如 240 nits → `sdr_white_scale = 3.0`），在所有輸出至 SwapChain 的 Pass 乘上 `sdr_white_scale`，才能與 SDR 副螢幕及 Windows 桌面亮度一致；HDR 照片高光再乘上 `headroom = (max_luminance * 0.975) / sdr_white_nits` 精準對齊螢幕峰值。
+- **macOS (`CAMetalLayer`, `rgba16Float`, `extendedLinearDisplayP3`)**：
+  - 數值 `1.0` 原生對應系統 SDR 白點，直接使用 `NSScreen.maximumExtendedDynamicRangeColorComponentValue` 作為 `headroom`。
+- **Linux (Wayland `wp_color_management_v1` / SDR fallback)**：
+  - SDR 螢幕直接輸出 `sRGB`；啟用 Wayland HDR 時依 `luminance` 描述對齊參考白。
+
+---
+
+## 4. 演進路線
+
+1. **Phase 1（已完成）**：Python 共核 + Windows 11 原生 D3D11/DirectComposition 殼（100% 官方簽章、免編譯、過 Smart App Control）。
+2. **Phase 2（進行中）**：建立 macOS Swift 6 / Metal 原生殼，將 `luminadesk.hlsl` 一對一移植為 `luminadesk.metal`。
+3. **Phase 3（規劃中）**：補齊 Linux Wayland Layer-Shell + OpenGL/Vulkan 原生殼，並可視需要將共核抽象為獨立套件或 Rust `UniFFI` crate。

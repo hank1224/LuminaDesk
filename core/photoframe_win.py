@@ -1,0 +1,1928 @@
+#!/usr/bin/env python3
+"""LuminaDesk Windows Gallery Engine (Shared Core v5).
+
+Features:
+- Reads local iCloud Photos NTFS folder directly (no library deduplication).
+- Weighted random 1-5 photo collage solver tuned for iOS aspect ratios + 64-bit dHash anti-burst guard.
+- Pure-Python EXIF/GPS parser + pillow-heif Display P3 & Apple HDR Gain Map extraction.
+- GPU-ready Spatial Gradient color anchors (evaluated in 32-bit float HLSL Pixel Shader on D3D11 scRGB).
+- Material You WCAG AA adaptive color palette (contrast >= 4.6:1).
+- Async Nominatim reverse geocoding with persistent ~1.1 km local grid cache.
+- Single-slot background FramePrefetcher for near-instant Next Photo switches.
+- Control channel via lightweight command queue directory (%LOCALAPPDATA%\\LuminaDesk\\cache\\ctrl)
+  for zero-dependency cross-process IPC with luminadesk-win.exe.
+"""
+from __future__ import annotations
+
+import argparse
+import colorsys
+from concurrent.futures import ThreadPoolExecutor
+import ctypes
+from ctypes import wintypes
+import datetime as dt
+from io import BytesIO
+import json
+import logging
+import math
+import os
+from pathlib import Path
+import random
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+import urllib.request
+
+from PIL import Image, ImageCms, ImageOps
+
+try:
+    import pillow_heif
+    pillow_heif.register_heif_opener()
+    HAS_HEIF = True
+except ImportError:
+    pillow_heif = None
+    HAS_HEIF = False
+
+LOG = logging.getLogger("luminadesk.gallery")
+ROOT = Path(__file__).resolve().parents[1]
+DESIGN_W, DESIGN_H = 480, 944
+IMAGE_EXTS = {".heic", ".heif", ".jpg", ".jpeg", ".png", ".webp", ".avif"}
+VIDEO_EXTS = {".mov", ".mp4", ".m4v"}
+MIN_FILE_BYTES = 4096
+MONTHS_SHORT = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+_SRGB_PROFILE = ImageCms.createProfile("sRGB")
+
+
+def default_cache_dir() -> Path:
+    base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+    return Path(base) / "LuminaDesk" / "cache"
+
+
+def read_json(path: Path, fallback=None):
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return fallback
+
+
+def atomic_write(path: Path, text: str) -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=".tmp-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as out:
+            out.write(text)
+        for attempt in range(6):
+            try:
+                os.replace(name, path)
+                return
+            except PermissionError:
+                if attempt == 5:
+                    raise
+                time.sleep(0.015 * (attempt + 1))
+    finally:
+        try:
+            os.unlink(name)
+        except FileNotFoundError:
+            pass
+
+
+def atomic_write_bytes(path: Path, data: bytes) -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=".tmp-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as out:
+            out.write(data)
+        for attempt in range(6):
+            try:
+                os.replace(name, path)
+                return
+            except PermissionError:
+                if attempt == 5:
+                    raise
+                time.sleep(0.015 * (attempt + 1))
+    finally:
+        try:
+            os.unlink(name)
+        except FileNotFoundError:
+            pass
+
+
+def find_tool(name: str) -> str | None:
+    local = ROOT / "bin" / f"{name}.exe"
+    if local.exists():
+        return str(local)
+    local_sub = ROOT / "bin" / name / f"{name}.exe"
+    if local_sub.exists():
+        return str(local_sub)
+    return shutil.which(name)
+
+
+def _format_file_size(num_bytes: int) -> str:
+    if num_bytes <= 0:
+        return ""
+    if num_bytes >= 1024 * 1024:
+        return f"{num_bytes / (1024 * 1024):.1f} MB"
+    return f"{max(1, round(num_bytes / 1024))} KB"
+
+
+def _format_megapixels(w: int, h: int) -> str:
+    if w <= 0 or h <= 0:
+        return ""
+    mp = (w * h) / 1_000_000.0
+    if mp >= 10.0:
+        return f"{round(mp)}MP"
+    return f"{mp:.1f}MP"
+
+
+# ---------------------------------------------------------------------------
+# Windows Multi-Monitor Geometry & DPI Scale Detection (EnumDisplayMonitors)
+# ---------------------------------------------------------------------------
+
+class _MONITORINFOEXW(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("rcMonitor", wintypes.RECT),
+        ("rcWork", wintypes.RECT),
+        ("dwFlags", wintypes.DWORD),
+        ("szDevice", wintypes.WCHAR * 32),
+    ]
+
+
+def query_all_monitors() -> list[dict]:
+    """Enumerate all connected Windows displays with physical bounds, work area, and per-monitor DPI."""
+    mons: list[dict] = []
+    try:
+        u32 = ctypes.WinDLL("user32", use_last_error=True)
+        try:
+            u32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+        except Exception:
+            pass
+        shcore = None
+        try:
+            shcore = ctypes.WinDLL("shcore", use_last_error=True)
+            shcore.GetDpiForMonitor.argtypes = [
+                wintypes.HMONITOR, ctypes.c_uint,
+                ctypes.POINTER(ctypes.c_uint), ctypes.POINTER(ctypes.c_uint),
+            ]
+            shcore.GetDpiForMonitor.restype = ctypes.c_long
+        except Exception:
+            shcore = None
+
+        MONENUMPROC = ctypes.WINFUNCTYPE(
+            wintypes.BOOL, wintypes.HMONITOR, wintypes.HDC, ctypes.POINTER(wintypes.RECT), wintypes.LPARAM
+        )
+
+        def _cb(hmon, _hdc, _lprect, _lparam):
+            mi = _MONITORINFOEXW()
+            mi.cbSize = ctypes.sizeof(_MONITORINFOEXW)
+            if u32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                r = mi.rcMonitor
+                w_r = mi.rcWork
+                pw = max(640, r.right - r.left)
+                ph = max(480, r.bottom - r.top)
+                scale = 1.0
+                if shcore is not None:
+                    dx = ctypes.c_uint(96)
+                    dy = ctypes.c_uint(96)
+                    if shcore.GetDpiForMonitor(hmon, 0, ctypes.byref(dx), ctypes.byref(dy)) == 0 and dx.value >= 96:
+                        scale = round(dx.value / 96.0, 3)
+                dev = mi.szDevice.replace("\\\\.\\", "").strip() or f"DISPLAY{len(mons) + 1}"
+                taskbar_h = max(0, r.bottom - w_r.bottom)
+                mons.append(dict(
+                    connector=dev,
+                    primary=bool(mi.dwFlags & 1),
+                    x=int(r.left),
+                    y=int(r.top),
+                    scale=scale,
+                    physical_w=pw,
+                    physical_h=ph,
+                    logical_w=round(pw / scale),
+                    logical_h=round(ph / scale),
+                    taskbar_h=taskbar_h if taskbar_h > 0 else round(48 * scale),
+                    hdr_active=bool(mi.dwFlags & 1),
+                ))
+            return True
+
+        u32.EnumDisplayMonitors(None, None, MONENUMPROC(_cb), 0)
+    except Exception:
+        pass
+
+    if not mons:
+        mons.append(dict(
+            connector="DISPLAY1", primary=True, x=0, y=0, scale=1.25,
+            physical_w=2560, physical_h=1440, logical_w=2048, logical_h=1152,
+            taskbar_h=60, hdr_active=True,
+        ))
+    # Sort so primary is first, then left-to-right by connector name
+    mons.sort(key=lambda m: (not m["primary"], m["connector"]))
+    return mons
+
+
+def query_primary_monitor() -> dict:
+    """Query primary Windows display physical resolution and DPI scale."""
+    mons = query_all_monitors()
+    return next((m for m in mons if m["primary"]), mons[0])
+
+
+def compute_layout_geometry(
+    monitor: dict,
+    settings: dict,
+    layout_mode: str = "hud_and_gallery",
+) -> tuple[tuple[int, int, int, int], tuple[int, int, int, int]]:
+    """Return (hud_rect_phys, gallery_rect_phys) top-and-bottom aligned above the taskbar.
+
+    - 'hud_and_gallery': Left 480x944 borderless HUD + Right 1-5 photo collage.
+    - 'gallery_only': Full-bleed 1-5 photo collage spanning the ENTIRE screen width (ZERO HUD whitespace!).
+    """
+    W, H = monitor["physical_w"], monitor["physical_h"]
+    mscale = monitor["scale"]
+    display_cfg = settings.get("display", {})
+    gap_x = display_cfg.get("gap_x", 60)
+
+    taskbar_h = int(monitor.get("taskbar_h") or round(48 * mscale))
+    margin_t = round(40 * mscale)
+    margin_b = taskbar_h + round(40 * mscale)
+    usable_h = max(360, H - margin_t - margin_b)
+
+    if layout_mode == "gallery_only":
+        margin_x = round(44 * mscale)
+        gallery_rect = (margin_x, margin_t, max(320, W - margin_x * 2), usable_h)
+        return (0, 0, 0, 0), gallery_rect
+
+    hud_scale = min(usable_h / (DESIGN_H * mscale), 1.0)
+    hud_w = round(DESIGN_W * hud_scale * mscale)
+    hud_h = round(DESIGN_H * hud_scale * mscale)
+    hud_x = round(gap_x * mscale)
+    hud_y = margin_t + (usable_h - hud_h) // 2
+
+    margin_r = round(52 * mscale)
+    gallery_x = hud_x + hud_w + round(48 * mscale)
+    gallery_w = max(320, W - gallery_x - margin_r)
+    gallery_y = hud_y
+    gallery_h = hud_h
+    return (hud_x, hud_y, hud_w, hud_h), (gallery_x, gallery_y, gallery_w, gallery_h)
+
+
+# ---------------------------------------------------------------------------
+# EXIF, Video Metadata & Async Nominatim Reverse Geocoding (~1.1 km cache)
+# ---------------------------------------------------------------------------
+
+def _to_float(val) -> float | None:
+    try:
+        if val is None:
+            return None
+        return float(val)
+    except (TypeError, ValueError, ZeroDivisionError):
+        return None
+
+
+def _dms_to_deg(dms, ref: str | None) -> float | None:
+    try:
+        d, m, s = [float(x) for x in dms]
+        deg = d + m / 60.0 + s / 3600.0
+        if ref and str(ref).strip().upper() in ("S", "W"):
+            deg = -deg
+        return deg if math.isfinite(deg) else None
+    except Exception:
+        return None
+
+
+def _format_exposure(exp_val) -> str:
+    f = _to_float(exp_val)
+    if not f or f <= 0:
+        return ""
+    if f >= 0.5:
+        return f"{f:.1f}s".replace(".0s", "s")
+    denom = round(1.0 / f)
+    return f"1/{denom}s" if denom >= 1 else f"{f:.2f}s"
+
+
+def _format_fnumber(fn_val) -> str:
+    f = _to_float(fn_val)
+    if not f or f <= 0:
+        return ""
+    s = f"{f:.2f}".rstrip("0").rstrip(".")
+    return f"f/{s}"
+
+
+def _format_date_time(dt_obj: dt.datetime | None) -> tuple[str, str]:
+    if dt_obj is None:
+        return ("", "")
+    date_str = f"{dt_obj.day:02d} {MONTHS_SHORT[dt_obj.month - 1]} {dt_obj.year}"
+    time_str = dt_obj.strftime("%H:%M")
+    return (date_str, time_str)
+
+
+def _read_exif_from_file(path: Path) -> Image.Exif | None:
+    try:
+        with Image.open(path) as im:
+            ex = im.getexif()
+            if ex:
+                return ex
+    except Exception:
+        pass
+    try:
+        with path.open("rb") as f:
+            data = f.read(262144)
+        for marker in (b"Exif\x00\x00MM\x00\x2a", b"Exif\x00\x00II\x2a\x00"):
+            idx = data.find(marker)
+            if idx >= 0:
+                ex = Image.Exif()
+                ex.load(data[idx:])
+                return ex
+    except Exception:
+        pass
+    return None
+
+
+class ReverseGeocoder:
+    def __init__(self, cache_path: Path):
+        self.cache_path = cache_path
+        self.data: dict[str, str] = read_json(cache_path, {}) or {}
+        self._last_net = 0.0
+        self._lock = threading.Lock()
+        self._inflight: set[str] = set()
+
+    def _key(self, lat: float, lon: float, lang: str) -> str:
+        return f"{lang}:{lat:.2f},{lon:.2f}"
+
+    def _coord_fallback(self, lat: float, lon: float) -> str:
+        return f"{abs(lat):.2f}°{'N' if lat >= 0 else 'S'}, {abs(lon):.2f}°{'E' if lon >= 0 else 'W'}"
+
+    def _fetch_network(self, lat: float, lon: float, lang: str, key: str) -> str | None:
+        try:
+            with self._lock:
+                wait = 1.1 - (time.monotonic() - self._last_net)
+                if wait > 0:
+                    time.sleep(wait)
+                self._last_net = time.monotonic()
+            params = urllib.parse.urlencode({
+                "format": "jsonv2",
+                "lat": f"{lat:.4f}",
+                "lon": f"{lon:.4f}",
+                "zoom": "10",
+                "addressdetails": "1",
+                "accept-language": lang,
+            })
+            req = urllib.request.Request(
+                f"https://nominatim.openstreetmap.org/reverse?{params}",
+                headers={"User-Agent": "LuminaDesk/1.0 (personal-desktop)"},
+            )
+            with urllib.request.urlopen(req, timeout=4) as resp:
+                payload = json.loads(resp.read(65536))
+            addr = payload.get("address") or {}
+            city = (
+                addr.get("city")
+                or addr.get("town")
+                or addr.get("municipality")
+                or addr.get("county")
+                or addr.get("state")
+                or addr.get("village")
+                or ""
+            )
+            country = addr.get("country") or ""
+            place = ", ".join(p for p in (city, country) if p) or payload.get("name") or self._coord_fallback(lat, lon)
+            with self._lock:
+                self.data[key] = place
+                atomic_write(self.cache_path, json.dumps(self.data, ensure_ascii=False, indent=2) + "\n")
+            return place
+        except Exception as err:
+            LOG.debug("Geocode failed for %s: %s", key, err)
+            return None
+
+    def lookup(
+        self,
+        lat: float | None,
+        lon: float | None,
+        lang: str = "en",
+        allow_network: bool = True,
+        on_resolved=None,
+    ) -> str:
+        if lat is None or lon is None or not (-90 <= lat <= 90 and -180 <= lon <= 180):
+            return ""
+        key = self._key(lat, lon, lang)
+        with self._lock:
+            if key in self.data:
+                return self.data[key]
+
+        fallback = self._coord_fallback(lat, lon)
+        if not allow_network:
+            with self._lock:
+                should_spawn = key not in self._inflight
+                if should_spawn:
+                    self._inflight.add(key)
+            if should_spawn:
+                def _bg():
+                    try:
+                        place = self._fetch_network(lat, lon, lang, key)
+                        if place and on_resolved:
+                            on_resolved(key, place)
+                    finally:
+                        with self._lock:
+                            self._inflight.discard(key)
+                threading.Thread(target=_bg, daemon=True, name="luminadesk-geo").start()
+            return fallback
+
+        place = self._fetch_network(lat, lon, lang, key)
+        return place or fallback
+
+
+def extract_photo_metadata(
+    path: Path,
+    geocoder: ReverseGeocoder,
+    lang: str = "en",
+    allow_network: bool = False,
+    on_geo_resolved=None,
+    img_size: tuple[int, int] | None = None,
+    is_hdr: bool = False,
+) -> dict:
+    ex = _read_exif_from_file(path)
+    dt_obj = None
+    model = ""
+    specs_parts: list[str] = []
+    lat = lon = None
+
+    if ex:
+        try:
+            sub = ex.get_ifd(0x8769) or {}
+            gps = ex.get_ifd(0x8825) or {}
+        except Exception:
+            sub, gps = {}, {}
+        raw_dt = sub.get(36867) or ex.get(306) or sub.get(36868)
+        if isinstance(raw_dt, str):
+            m = re.match(r"(\d{4}):(\d{2}):(\d{2})\s+(\d{2}):(\d{2})", raw_dt.strip())
+            if m:
+                try:
+                    dt_obj = dt.datetime(*map(int, m.groups()))
+                except ValueError:
+                    pass
+        raw_model = ex.get(272)
+        if isinstance(raw_model, str):
+            model = raw_model.strip()
+
+        fl35 = sub.get(41989)
+        fl = _to_float(sub.get(37386))
+        if fl35 and int(_to_float(fl35) or 0) > 0:
+            specs_parts.append(f"{int(round(float(fl35)))}mm")
+        elif fl and fl > 0:
+            specs_parts.append(f"{fl:.0f}mm")
+
+        fn = _format_fnumber(sub.get(33437))
+        if fn:
+            specs_parts.append(fn)
+        exp = _format_exposure(sub.get(33434))
+        if exp:
+            specs_parts.append(exp)
+        iso = sub.get(34855)
+        if isinstance(iso, (tuple, list)) and iso:
+            iso = iso[0]
+        if iso and int(_to_float(iso) or 0) > 0:
+            specs_parts.append(f"ISO {int(float(iso))}")
+
+        if 2 in gps and 4 in gps:
+            lat = _dms_to_deg(gps.get(2), gps.get(1))
+            lon = _dms_to_deg(gps.get(4), gps.get(3))
+
+    if dt_obj is None:
+        try:
+            dt_obj = dt.datetime.fromtimestamp(path.stat().st_mtime)
+        except OSError:
+            pass
+
+    date_str, time_str = _format_date_time(dt_obj)
+    weekday_str = dt_obj.strftime("%a") if dt_obj is not None else ""
+    taken_ts = int(dt_obj.timestamp()) if dt_obj is not None else 0
+    geo_key = geocoder._key(lat, lon, lang) if (lat is not None and lon is not None) else ""
+    location = (
+        geocoder.lookup(lat, lon, lang, allow_network=allow_network, on_resolved=on_geo_resolved)
+        if (lat is not None and lon is not None)
+        else ""
+    )
+    try:
+        file_bytes = path.stat().st_size
+    except OSError:
+        file_bytes = 0
+    ext_label = path.suffix.lstrip(".").upper()
+    if ext_label == "JPEG":
+        ext_label = "JPG"
+    pw, ph = img_size if img_size else (0, 0)
+    res_str = f"{pw}×{ph}" if (pw > 0 and ph > 0) else ""
+    mp_str = _format_megapixels(pw, ph)
+    size_str = _format_file_size(file_bytes)
+
+    line1 = " · ".join(p for p in (date_str, location) if p) or path.stem
+    line2 = " · ".join(p for p in (time_str, model) if p) or path.name
+    line3 = "  ".join(specs_parts) or "Photo"
+    return dict(
+        path=str(path),
+        kind="photo",
+        date=date_str,
+        time=time_str,
+        weekday=weekday_str,
+        taken_ts=taken_ts,
+        location=location,
+        geo_key=geo_key,
+        device=model,
+        specs=line3,
+        line1=line1,
+        line2=line2,
+        line3=line3,
+        format=ext_label,
+        megapixels=mp_str,
+        resolution=res_str,
+        file_size=size_str,
+        is_hdr=is_hdr,
+    )
+
+
+def probe_video_info(path: Path) -> dict:
+    info = dict(
+        duration=0.0, width=0, height=0, fps=0.0, transfer="",
+        creation_time="", iso6709="", model="", rotation=0,
+    )
+    ffprobe = find_tool("ffprobe")
+    if not ffprobe:
+        try:
+            import video_win as vw
+            return vw.probe_video_mf(path)
+        except Exception as err:
+            LOG.debug("MF probe failed for %s: %s", path.name, err)
+            return info
+    try:
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        out = subprocess.check_output(
+            [
+                ffprobe, "-v", "error", "-print_format", "json",
+                "-show_format", "-show_streams", "-select_streams", "v:0", str(path),
+            ],
+            text=True,
+            timeout=10,
+            creationflags=creationflags,
+        )
+        data = json.loads(out)
+        fmt = data.get("format") or {}
+        ftags = {k.lower(): v for k, v in (fmt.get("tags") or {}).items()}
+        info["duration"] = float(fmt.get("duration") or 0.0)
+        info["creation_time"] = ftags.get("creation_time") or ftags.get("com.apple.quicktime.creationdate") or ""
+        info["iso6709"] = ftags.get("com.apple.quicktime.location.iso6709") or ftags.get("location") or ""
+        info["model"] = ftags.get("com.apple.quicktime.model") or ""
+        streams = data.get("streams") or []
+        if streams:
+            st = streams[0]
+            info["width"] = int(st.get("width") or 0)
+            info["height"] = int(st.get("height") or 0)
+            info["transfer"] = str(st.get("color_transfer") or "").lower()
+            rfr = str(st.get("avg_frame_rate") or st.get("r_frame_rate") or "0/1")
+            if "/" in rfr:
+                num, den = rfr.split("/", 1)
+                if float(den) > 0:
+                    info["fps"] = float(num) / float(den)
+            for sd in st.get("side_data_list") or []:
+                if "rotation" in sd:
+                    info["rotation"] = abs(int(sd["rotation"]))
+    except Exception as err:
+        LOG.debug("ffprobe failed for %s: %s", path.name, err)
+    return info
+
+
+def extract_video_frame(path: Path, vinfo: dict) -> Image.Image:
+    ffmpeg = find_tool("ffmpeg")
+    if not ffmpeg:
+        import video_win as vw
+        return vw.extract_video_frame_mf(path, vinfo)
+    dur = vinfo.get("duration") or 0.0
+    seek = min(dur * 0.2, 4.0) if dur > 1.2 else 0.0
+    is_hdr = vinfo.get("transfer") in ("arib-std-b67", "smpte2084")
+    vf = "thumbnail=24"
+    if is_hdr:
+        vf = (
+            "thumbnail=24,"
+            "zscale=t=linear:npl=100,format=gbrpf32le,"
+            "zscale=p=bt709,tonemap=tonemap=hable:desat=0,"
+            "zscale=t=bt709:m=bt709:r=tv,format=yuv420p"
+        )
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    cmd = [ffmpeg, "-v", "error"]
+    if seek > 0:
+        cmd += ["-ss", f"{seek:.2f}"]
+    cmd += ["-i", str(path), "-vf", vf, "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"]
+    proc = subprocess.run(cmd, capture_output=True, timeout=25, check=False, creationflags=creationflags)
+    if proc.returncode != 0 or not proc.stdout:
+        cmd_fb = [ffmpeg, "-v", "error", "-i", str(path), "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"]
+        proc = subprocess.run(cmd_fb, capture_output=True, timeout=20, check=False, creationflags=creationflags)
+        if proc.returncode != 0 or not proc.stdout:
+            raise RuntimeError(f"ffmpeg frame extract failed for {path.name}")
+    return Image.open(BytesIO(proc.stdout)).convert("RGB")
+
+
+def extract_video_metadata(
+    path: Path,
+    vinfo: dict,
+    geocoder: ReverseGeocoder,
+    lang: str = "en",
+    allow_network: bool = False,
+    on_geo_resolved=None,
+) -> dict:
+    dt_obj = None
+    raw_ct = vinfo.get("creation_time") or ""
+    if raw_ct:
+        try:
+            iso = raw_ct.replace("Z", "+00:00")
+            dt_obj = dt.datetime.fromisoformat(iso).astimezone().replace(tzinfo=None)
+        except ValueError:
+            pass
+    if dt_obj is None:
+        try:
+            dt_obj = dt.datetime.fromtimestamp(path.stat().st_mtime)
+        except OSError:
+            pass
+
+    lat = lon = None
+    iso_loc = vinfo.get("iso6709") or ""
+    m = re.match(r"([+-]\d+(?:\.\d+)?)([+-]\d+(?:\.\d+)?)", iso_loc.strip())
+    if m:
+        lat, lon = float(m.group(1)), float(m.group(2))
+
+    date_str, time_str = _format_date_time(dt_obj)
+    weekday_str = dt_obj.strftime("%a") if dt_obj is not None else ""
+    taken_ts = int(dt_obj.timestamp()) if dt_obj is not None else 0
+    geo_key = geocoder._key(lat, lon, lang) if (lat is not None and lon is not None) else ""
+    location = (
+        geocoder.lookup(lat, lon, lang, allow_network=allow_network, on_resolved=on_geo_resolved)
+        if (lat is not None and lon is not None)
+        else ""
+    )
+    device = vinfo.get("model") or "iOS Video"
+    try:
+        file_bytes = path.stat().st_size
+    except OSError:
+        file_bytes = 0
+    ext_label = path.suffix.lstrip(".").upper()
+
+    w, h = vinfo.get("width", 0), vinfo.get("height", 0)
+    rot = vinfo.get("rotation", 0)
+    disp_w, disp_h = (h, w) if rot in (90, 270) else (w, h)
+    res_str = f"{disp_w}×{disp_h}" if (disp_w > 0 and disp_h > 0) else ""
+    short_side = min(w, h) if (w and h) else 0
+    res_label = "4K" if short_side >= 2000 else ("1080p" if short_side >= 1000 else (f"{short_side}p" if short_side else "Video"))
+    fps = round(vinfo.get("fps") or 0)
+    dur = vinfo.get("duration") or 0.0
+    dur_str = f"{int(dur // 60)}:{int(dur % 60):02d}" if dur > 0 else ""
+    is_hdr = vinfo.get("transfer") in ("arib-std-b67", "smpte2084")
+
+    parts = [res_label]
+    if fps > 0:
+        parts.append(f"{fps}fps")
+    if dur_str:
+        parts.append(dur_str)
+
+    line1 = " · ".join(p for p in (date_str, location) if p) or path.stem
+    line2 = " · ".join(p for p in (time_str, device) if p)
+    line3 = "  ".join(parts)
+    return dict(
+        path=str(path),
+        kind="video",
+        date=date_str,
+        time=time_str,
+        weekday=weekday_str,
+        taken_ts=taken_ts,
+        location=location,
+        geo_key=geo_key,
+        device=device,
+        specs=line3,
+        line1=line1,
+        line2=line2,
+        line3=line3,
+        format=ext_label,
+        megapixels=res_label,
+        resolution=res_str,
+        file_size=_format_file_size(file_bytes),
+        duration=dur,
+        is_hdr=is_hdr,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Decoding + Display P3 Detection + Apple HDR Gain Map Extraction (pillow-heif)
+# ---------------------------------------------------------------------------
+
+def is_readable_media(path: Path) -> bool:
+    try:
+        st = path.stat()
+        if st.st_size < MIN_FILE_BYTES:
+            return False
+        with path.open("rb") as f:
+            return len(f.read(32)) >= 12
+    except OSError:
+        return False
+
+
+def _is_display_p3_icc(icc_bytes: bytes | None, nclx: dict | None = None) -> bool:
+    if isinstance(nclx, dict) and nclx.get("color_primaries") == 12:
+        return True
+    if not icc_bytes:
+        return False
+    try:
+        desc = ImageCms.getProfileDescription(ImageCms.ImageCmsProfile(BytesIO(icc_bytes))) or ""
+        dl = desc.lower()
+        if "display p3" in dl or "p3" in dl:
+            return True
+    except Exception:
+        pass
+    low = icc_bytes.lower()
+    return (b"display p3" in low) or (b"p3d65" in low) or (b"dcip3" in low)
+
+
+def _apply_icc_to_srgb(img: Image.Image, icc_bytes: bytes | None) -> Image.Image:
+    if not icc_bytes:
+        return img
+    try:
+        src_profile = ImageCms.ImageCmsProfile(BytesIO(icc_bytes))
+        return ImageCms.profileToProfile(img, src_profile, _SRGB_PROFILE, outputMode="RGB")
+    except Exception:
+        return img
+
+
+def decode_photo_with_hdr(path: Path) -> tuple[Image.Image, Image.Image, Image.Image | None, str]:
+    """Decode photo, returning (srgb_for_analysis, gpu_base_rgb, gainmap_L_or_None, colorspace).
+
+    - colorspace is 'display_p3' if the photo carries a Display P3 ICC profile (preserved intact for
+      D3D11 scRGB GPU rendering so wide gamut is never clipped!), else 'srgb'.
+    - gainmap_L is the oriented 8-bit Apple HDR Gain Map when present inside HEIC/HEIF.
+    """
+    ext = path.suffix.lower()
+    gainmap: Image.Image | None = None
+    colorspace = "srgb"
+    icc: bytes | None = None
+    nclx: dict | None = None
+
+    if ext in (".heic", ".heif") and HAS_HEIF:
+        hf = pillow_heif.open_heif(str(path), convert_hdr_to_8bit=True)
+        icc = hf.info.get("icc_profile")
+        nclx = hf.info.get("nclx_profile")
+        raw = hf.to_pillow()
+        # Extract Apple HDR Gain Map auxiliary image if present
+        try:
+            aux_dict = hf.info.get("aux") or {}
+            for aux_type, aux_ids in aux_dict.items():
+                if "hdrgainmap" in str(aux_type).lower() and aux_ids:
+                    aux_img = hf.get_aux_image(aux_ids[0]).to_pillow().convert("L")
+                    gainmap = aux_img
+                    break
+        except Exception as err:
+            LOG.debug("Gain map extraction skipped for %s: %s", path.name, err)
+        im = ImageOps.exif_transpose(raw)
+    else:
+        with Image.open(path) as raw:
+            icc = raw.info.get("icc_profile")
+            im = ImageOps.exif_transpose(raw)
+
+    if im.mode == "RGBA":
+        bg = Image.new("RGB", im.size, (16, 18, 22))
+        bg.paste(im, mask=im.split()[3])
+        im = bg
+    else:
+        im = im.convert("RGB")
+
+    if gainmap is not None:
+        ew, eh = im.size
+        gw, gh = gainmap.size
+        if (ew > eh) != (gw > gh) and abs(ew - eh) > 16 and abs(gw - gh) > 16:
+            gainmap = gainmap.transpose(Image.Transpose.ROTATE_270)
+
+    if _is_display_p3_icc(icc, nclx):
+        colorspace = "display_p3"
+        srgb_img = _apply_icc_to_srgb(im, icc)
+        return srgb_img, im, gainmap, colorspace
+
+    srgb_img = _apply_icc_to_srgb(im, icc)
+    return srgb_img, srgb_img, gainmap, "srgb"
+
+
+def _image_pixels(img: Image.Image) -> list:
+    fn = getattr(img, "get_flattened_data", None)
+    return list(fn()) if fn else list(img.getdata())
+
+
+def compute_dhash(img: Image.Image) -> int:
+    small = img.convert("L").resize((9, 8), Image.Resampling.BILINEAR)
+    px = _image_pixels(small)
+    bits = 0
+    for r in range(8):
+        row = r * 9
+        for c in range(8):
+            bits = (bits << 1) | (1 if px[row + c] > px[row + c + 1] else 0)
+    return bits
+
+
+def hamming(a: int, b: int) -> int:
+    return (a ^ b).bit_count()
+
+
+# ---------------------------------------------------------------------------
+# Media Library (NO deduplication — keeps every photo and video)
+# ---------------------------------------------------------------------------
+
+class MediaLibrary:
+    def __init__(self):
+        self.photos: list[dict] = []
+        self.videos: list[dict] = []
+        self.photo_bag: list[int] = []
+        self.video_bag: list[int] = []
+        self.bad_paths: set[str] = set()
+        self.source_dir: Path | None = None
+
+    def scan(self, source_dir: Path) -> None:
+        photos: list[dict] = []
+        videos: list[dict] = []
+        for dirpath, _dirnames, filenames in os.walk(source_dir):
+            for fname in filenames:
+                if fname.startswith(".") or fname.startswith("._"):
+                    continue
+                ext = Path(fname).suffix.lower()
+                full = os.path.join(dirpath, fname)
+                if full in self.bad_paths:
+                    continue
+                if ext in IMAGE_EXTS:
+                    photos.append(dict(path=full, kind="photo", name=fname))
+                elif ext in VIDEO_EXTS:
+                    videos.append(dict(path=full, kind="video", name=fname))
+        self.photos = photos
+        self.videos = videos
+        self.source_dir = source_dir
+        self._refill_photos()
+        self._refill_videos()
+        LOG.info("Indexed %d photos + %d videos from %s", len(photos), len(videos), source_dir)
+
+    def _refill_photos(self) -> None:
+        self.photo_bag = list(range(len(self.photos)))
+        random.shuffle(self.photo_bag)
+
+    def _refill_videos(self) -> None:
+        self.video_bag = list(range(len(self.videos)))
+        random.shuffle(self.video_bag)
+
+    def pick_video(self) -> tuple[dict, dict, Image.Image] | None:
+        if not self.videos:
+            return None
+        for _ in range(min(15, len(self.videos))):
+            if not self.video_bag:
+                self._refill_videos()
+            entry = self.videos[self.video_bag.pop()]
+            path = Path(entry["path"])
+            if entry["path"] in self.bad_paths or not is_readable_media(path):
+                self.bad_paths.add(entry["path"])
+                continue
+            try:
+                vinfo = probe_video_info(path)
+                dur = float(vinfo.get("duration") or 0.0)
+                if not vinfo.get("width") or (dur > 0.0 and dur < 0.8):
+                    continue
+                still = extract_video_frame(path, vinfo)
+                return entry, vinfo, still
+            except Exception as err:
+                LOG.debug("Skipping video %s: %s", entry["name"], err)
+                self.bad_paths.add(entry["path"])
+        return None
+
+    def pick_photos(self, count: int) -> list[dict]:
+        if not self.photos:
+            return []
+        selected: list[dict] = []
+        hashes: list[int] = []
+        attempts = 0
+        max_attempts = max(25, count * 10)
+
+        def _decode_one(entry: dict):
+            path = Path(entry["path"])
+            if entry["path"] in self.bad_paths or not is_readable_media(path):
+                return entry, None, "unreadable"
+            try:
+                srgb, base, gainmap, cs = decode_photo_with_hdr(path)
+                w, h = srgb.size
+                if w < 240 or h < 240:
+                    return entry, None, "small"
+                ratio = w / h
+                if count >= 2 and (ratio < 0.42 or ratio > 2.4):
+                    return entry, None, "ratio"
+                return entry, dict(
+                    entry=entry,
+                    srgb=srgb,
+                    base=base,
+                    gainmap=gainmap,
+                    colorspace=cs,
+                    dhash=compute_dhash(srgb),
+                    orig_size=(w, h),
+                ), None
+            except Exception as err:
+                LOG.debug("Skipping photo %s: %s", entry["name"], err)
+                return entry, None, "bad"
+
+        workers = min(4, max(1, count))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            while len(selected) < count and attempts < max_attempts:
+                need = count - len(selected)
+                batch_n = min(need, max_attempts - attempts)
+                batch = []
+                for _ in range(batch_n):
+                    if not self.photo_bag:
+                        self._refill_photos()
+                    batch.append(self.photos[self.photo_bag.pop()])
+                    attempts += 1
+                results = list(pool.map(_decode_one, batch)) if len(batch) > 1 else [_decode_one(batch[0])]
+                for entry, item, err_kind in results:
+                    if err_kind in ("unreadable", "bad"):
+                        self.bad_paths.add(entry["path"])
+                        continue
+                    if item is None:
+                        continue
+                    if any(hamming(item["dhash"], prev) < 12 for prev in hashes):
+                        continue
+                    selected.append(item)
+                    hashes.append(item["dhash"])
+                    if len(selected) >= count:
+                        break
+        return selected
+
+
+# ---------------------------------------------------------------------------
+# 1-5 Photo iOS-Ratio Dynamic Collage Solver
+# ---------------------------------------------------------------------------
+
+def _contain_size(ratio: float, sw: int, sh: int) -> tuple[int, int]:
+    if sw <= 0 or sh <= 0:
+        return (0, 0)
+    if sw / sh >= ratio:
+        h = sh
+        w = max(1, int(round(h * ratio)))
+    else:
+        w = sw
+        h = max(1, int(round(w / ratio)))
+    return (w, h)
+
+
+def _split_row(x: int, y: int, w: int, h: int, ratios: list[float], gap: int) -> list[tuple[int, int, int, int]]:
+    n = len(ratios)
+    avail_w = w - gap * (n - 1)
+    total_r = sum(ratios) or 1.0
+    slots = []
+    cur_x = x
+    for i, r in enumerate(ratios):
+        sw = avail_w - (cur_x - x - gap * i) if i == n - 1 else max(60, int(round(avail_w * (r / total_r))))
+        slots.append((cur_x, y, sw, h))
+        cur_x += sw + gap
+    return slots
+
+
+def _split_col(x: int, y: int, w: int, h: int, ratios: list[float], gap: int) -> list[tuple[int, int, int, int]]:
+    n = len(ratios)
+    avail_h = h - gap * (n - 1)
+    inv = [1.0 / max(0.25, r) for r in ratios]
+    total_inv = sum(inv) or 1.0
+    slots = []
+    cur_y = y
+    for i, iv in enumerate(inv):
+        sh = avail_h - (cur_y - y - gap * i) if i == n - 1 else max(60, int(round(avail_h * (iv / total_inv))))
+        slots.append((x, cur_y, w, sh))
+        cur_y += sh + gap
+    return slots
+
+
+def _candidate_layouts(ratios: list[float], rect: tuple[int, int, int, int], gap: int):
+    x, y, w, h = rect
+    n = len(ratios)
+    if n == 1:
+        yield [0], [(x, y, w, h)]
+        return
+    if n == 2:
+        yield [0, 1], _split_row(x, y, w, h, [ratios[0], ratios[1]], gap)
+        yield [0, 1], _split_col(x, y, w, h, [ratios[0], ratios[1]], gap)
+        return
+    if n == 3:
+        yield [0, 1, 2], _split_row(x, y, w, h, ratios, gap)
+        for hero in range(3):
+            others = [i for i in range(3) if i != hero]
+            order = [hero, others[0], others[1]]
+            rh = ratios[hero]
+            ro = [ratios[others[0]], ratios[others[1]]]
+            left_frac = max(0.34, min(0.56, rh / (rh + (ro[0] + ro[1]) / 2.6)))
+            lw = int(round((w - gap) * left_frac))
+            rw = w - gap - lw
+            yield order, [(x, y, lw, h)] + _split_col(x + lw + gap, y, rw, h, ro, gap)
+            yield [others[0], others[1], hero], _split_col(x, y, rw, h, ro, gap) + [(x + rw + gap, y, lw, h)]
+            top_frac = max(0.38, min(0.58, (1.0 / rh) / ((1.0 / rh) + 1.0 / (ro[0] + ro[1]))))
+            th = int(round((h - gap) * top_frac))
+            bh = h - gap - th
+            yield order, [(x, y, w, th)] + _split_row(x, y + th + gap, w, bh, ro, gap)
+        return
+    if n == 4:
+        for perm in ((0, 1, 2, 3), (0, 2, 1, 3), (0, 3, 1, 2)):
+            th = int(round((h - gap) * 0.5))
+            bh = h - gap - th
+            slots = (
+                _split_row(x, y, w, th, [ratios[perm[0]], ratios[perm[1]]], gap)
+                + _split_row(x, y + th + gap, w, bh, [ratios[perm[2]], ratios[perm[3]]], gap)
+            )
+            yield list(perm), slots
+        for hero in range(4):
+            others = [i for i in range(4) if i != hero]
+            lw = int(round((w - gap) * 0.36))
+            rw = w - gap - lw
+            th = int(round((h - gap) * 0.48))
+            bh = h - gap - th
+            slots = (
+                [(x, y, lw, h), (x + lw + gap, y, rw, th)]
+                + _split_row(x + lw + gap, y + th + gap, rw, bh, [ratios[others[1]], ratios[others[2]]], gap)
+            )
+            yield [hero, others[0], others[1], others[2]], slots
+        return
+    if n == 5:
+        for shift in range(5):
+            perm = [(i + shift) % 5 for i in range(5)]
+            th = int(round((h - gap) * 0.50))
+            bh = h - gap - th
+            yield perm, (
+                _split_row(x, y, w, th, [ratios[perm[0]], ratios[perm[1]]], gap)
+                + _split_row(x, y + th + gap, w, bh, [ratios[perm[2]], ratios[perm[3]], ratios[perm[4]]], gap)
+            )
+            lw = int(round((w - gap) * 0.35))
+            rw = w - gap - lw
+            yield perm, (
+                [(x, y, lw, h)]
+                + _split_row(x + lw + gap, y, rw, th, [ratios[perm[1]], ratios[perm[2]]], gap)
+                + _split_row(x + lw + gap, y + th + gap, rw, bh, [ratios[perm[3]], ratios[perm[4]]], gap)
+            )
+
+
+def solve_collage(
+    items: list[dict],
+    gallery_rect: tuple[int, int, int, int],
+    gap: int,
+) -> tuple[list[dict], list[tuple[int, int, int, int]]]:
+    cur = list(items)
+    gx, gy, gw, gh = gallery_rect
+    total_area = float(gw * gh)
+
+    while len(cur) >= 1:
+        ratios = [it["srgb"].width / it["srgb"].height for it in cur]
+        best_score = -1.0
+        best_order = None
+        best_slots = None
+        for order, slots in _candidate_layouts(ratios, gallery_rect, gap):
+            areas = []
+            min_dim = 10**9
+            for idx, (_sx, _sy, sw, sh) in zip(order, slots):
+                cw, ch = _contain_size(ratios[idx], sw, sh)
+                areas.append(cw * ch)
+                min_dim = min(min_dim, cw, ch)
+            if len(cur) >= 3 and min_dim < min(gw, gh) * 0.24:
+                continue
+            coverage = sum(areas) / total_area
+            balance = (min(areas) / max(areas)) if max(areas) > 0 else 0.0
+            score = coverage * (0.78 + 0.22 * balance)
+            if score > best_score:
+                best_score = score
+                best_order = order
+                best_slots = slots
+        if best_order is not None and best_slots is not None:
+            return [cur[i] for i in best_order], best_slots
+        cur.pop()
+
+    return items[:1], [gallery_rect]
+
+
+# ---------------------------------------------------------------------------
+# Spatial Gradient Control Points + Material You WCAG AA Theme Engine
+# ---------------------------------------------------------------------------
+
+def _srgb_to_lin(c: float) -> float:
+    c = max(0.0, min(1.0, c / 255.0))
+    return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+
+def relative_luminance(rgb: tuple[float, float, float]) -> float:
+    return 0.2126 * _srgb_to_lin(rgb[0]) + 0.7152 * _srgb_to_lin(rgb[1]) + 0.0722 * _srgb_to_lin(rgb[2])
+
+
+def contrast_ratio(l1: float, l2: float) -> float:
+    hi, lo = max(l1, l2), min(l1, l2)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def rgb_to_hex(rgb: tuple[int, int, int]) -> str:
+    return f"{max(0, min(255, int(rgb[0]))):02X}{max(0, min(255, int(rgb[1]))):02X}{max(0, min(255, int(rgb[2]))):02X}"
+
+
+def hex_to_rgb(hex_str: str) -> tuple[int, int, int]:
+    h = hex_str.lstrip("#")
+    return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))
+
+
+def _hue_dist(h1: float, h2: float) -> float:
+    d = abs(h1 - h2) % 1.0
+    return min(d, 1.0 - d)
+
+
+def _hue_lerp(h1: float, h2: float, t: float) -> float:
+    diff = ((h2 - h1 + 0.5) % 1.0) - 0.5
+    return (h1 + diff * t) % 1.0
+
+
+def _extract_ambient_tones(img: Image.Image) -> list[tuple[float, float, float]]:
+    small = img.resize((56, 56), Image.Resampling.BILINEAR).convert("RGB")
+    quant = small.quantize(colors=10, method=Image.Quantize.MEDIANCUT)
+    palette = quant.getpalette() or []
+    counts = quant.getcolors() or []
+    total = sum(c for c, _ in counts) or 1
+    scored = []
+    for count, idx in counts:
+        r, g, b = palette[idx * 3: idx * 3 + 3]
+        h, l, s = colorsys.rgb_to_hls(r / 255.0, g / 255.0, b / 255.0)
+        frac = count / total
+        if frac < 0.03 or l < 0.03 or l > 0.97:
+            continue
+        sat_boost = 0.20 + 0.80 * (min(s, 0.90) ** 0.72)
+        lum_weight = 1.0 - abs(l - 0.50) * 0.65
+        score = (0.20 + 0.80 * math.sqrt(frac)) * sat_boost * lum_weight
+        scored.append((score, (h, l, s)))
+    scored.sort(key=lambda x: x[0], reverse=True)
+    if not scored:
+        return [(0.60, 0.28, 0.30)]
+    distinct = []
+    for _, hls in scored:
+        if all(_hue_dist(hls[0], prev[0]) > 0.07 or abs(hls[1] - prev[1]) > 0.22 for prev in distinct):
+            distinct.append(hls)
+        if len(distinct) >= 4:
+            break
+    return distinct or [scored[0][1]]
+
+
+def _pick_distinct_tone(candidates: list[tuple[float, float, float]], existing_hues: list[float]):
+    if not existing_hues or len(candidates) <= 1:
+        return candidates[0]
+    top = candidates[0]
+    if all(_hue_dist(top[0], eh) >= 0.09 for eh in existing_hues):
+        return top
+    for cand in candidates[1:]:
+        if cand[2] >= 0.12 and all(_hue_dist(cand[0], eh) >= 0.11 for eh in existing_hues):
+            return cand
+    return top
+
+
+def _harmonize_hls(hls, anchor_hls, dark_mode: bool, pull_strength: float = 0.08) -> tuple[float, float, float]:
+    h, l, s = hls
+    ah, al, _ = anchor_hls
+    h_out = _hue_lerp(h, ah, pull_strength)
+    s_out = max(0.28 if dark_mode else 0.26, min(0.66 if dark_mode else 0.52, s * 0.92 + 0.18))
+    if dark_mode:
+        l_target = max(0.18, min(0.42, 0.17 + l * 0.28))
+    else:
+        l_target = max(0.58, min(0.82, 0.58 + l * 0.24))
+    l_out = l_target * (1.0 - pull_strength * 0.3) + al * (pull_strength * 0.3)
+    r, g, b = colorsys.hls_to_rgb(h_out, l_out, s_out)
+    return (r * 255.0, g * 255.0, b * 255.0)
+
+
+def extract_dominant_accent(img: Image.Image, fallback_hex: str = "FF83AB") -> tuple[int, int, int]:
+    small = img.resize((64, 64), Image.Resampling.BILINEAR).convert("RGB")
+    quant = small.quantize(colors=10, method=Image.Quantize.MEDIANCUT)
+    palette = quant.getpalette() or []
+    counts = quant.getcolors() or []
+    total = sum(c for c, _ in counts) or 1
+    best_score = -1.0
+    best_rgb = None
+    for count, idx in counts:
+        r, g, b = palette[idx * 3: idx * 3 + 3]
+        _h, l, s = colorsys.rgb_to_hls(r / 255.0, g / 255.0, b / 255.0)
+        if s < 0.18 or l < 0.10 or l > 0.92:
+            continue
+        frac = count / total
+        score = (s ** 1.4) * (0.25 + 0.75 * math.sqrt(frac)) * (1.0 - abs(l - 0.52))
+        if score > best_score:
+            best_score = score
+            best_rgb = (r, g, b)
+    return best_rgb if best_rgb is not None else hex_to_rgb(fallback_hex)
+
+
+def tune_accent_for_contrast(rgb: tuple[int, int, int], bg_lum: float, dark_mode: bool, min_ratio: float = 4.6) -> str:
+    h, l, s = colorsys.rgb_to_hls(rgb[0] / 255.0, rgb[1] / 255.0, rgb[2] / 255.0)
+    s = max(0.45, min(0.88, s))
+    step = 0.025 if dark_mode else -0.025
+    cur_l = max(0.58, l) if dark_mode else min(0.42, l)
+    for _ in range(36):
+        rr, gg, bb = colorsys.hls_to_rgb(h, cur_l, s)
+        cand = (round(rr * 255), round(gg * 255), round(bb * 255))
+        if contrast_ratio(relative_luminance(cand), bg_lum) >= min_ratio:
+            return rgb_to_hex(cand)
+        cur_l = max(0.08, min(0.95, cur_l + step))
+    rr, gg, bb = colorsys.hls_to_rgb(h, cur_l, s)
+    return rgb_to_hex((round(rr * 255), round(gg * 255), round(bb * 255)))
+
+
+def compute_spatial_gradient_and_theme(
+    srgb_images: list[Image.Image],
+    slots_phys: list[tuple[int, int, int, int]],
+    monitor: dict,
+    settings: dict,
+    layout_mode: str = "hud_and_gallery",
+) -> tuple[dict, dict]:
+    """Compute GPU spatial gradient control points (max 8 anchors) and WCAG AA adaptive theme."""
+    W, H = monitor["physical_w"], monitor["physical_h"]
+    hud_rect, gallery_rect = compute_layout_geometry(monitor, settings, layout_mode=layout_mode)
+    has_hud = (layout_mode != "gallery_only" and hud_rect[2] > 0)
+
+    lums = []
+    for img in srgb_images[:3]:
+        tiny = img.resize((24, 24), Image.Resampling.BILINEAR).convert("RGB")
+        px = _image_pixels(tiny)
+        avg = (sum(p[0] for p in px) / len(px), sum(p[1] for p in px) / len(px), sum(p[2] for p in px) / len(px))
+        lums.append(relative_luminance(avg))
+    avg_lum = sum(lums) / max(1, len(lums))
+    dark_mode = avg_lum <= 0.44
+
+    raw_anchors = []
+    used_hues: list[float] = []
+
+    def _add_anchor(crop: Image.Image, nx: float, ny: float, weight: float):
+        cands = _extract_ambient_tones(crop)
+        chosen = _pick_distinct_tone(cands, used_hues)
+        used_hues.append(chosen[0])
+        raw_anchors.append((nx, ny, chosen, weight))
+
+    if len(srgb_images) == 1:
+        img = srgb_images[0]
+        sx, sy, sw, sh = slots_phys[0]
+        iw, ih = img.size
+        zones = [
+            (img.crop((0, 0, iw // 2, ih // 2)), (sx + sw * 0.20) / W, (sy + sh * 0.18) / H, 1.15),
+            (img.crop((iw // 2, 0, iw, ih // 2)), (sx + sw * 0.85) / W, (sy + sh * 0.20) / H, 1.15),
+            (img.crop((0, ih // 2, iw // 2, ih)), (sx + sw * 0.20) / W, (sy + sh * 0.84) / H, 1.10),
+            (img.crop((iw // 2, ih // 2, iw, ih)), (sx + sw * 0.85) / W, (sy + sh * 0.84) / H, 1.10),
+        ]
+        for crop, nx, ny, weight in zones:
+            _add_anchor(crop, nx, ny, weight)
+    elif len(srgb_images) == 2:
+        for img, (sx, sy, sw, sh) in zip(srgb_images, slots_phys):
+            iw, ih = img.size
+            nx = (sx + sw * 0.5) / W
+            _add_anchor(img.crop((0, 0, iw, ih // 2)), nx, (sy + sh * 0.18) / H, 1.20)
+            _add_anchor(img.crop((0, ih // 2, iw, ih)), nx, (sy + sh * 0.84) / H, 1.15)
+    else:
+        for img, (sx, sy, sw, sh) in zip(srgb_images, slots_phys):
+            nx = (sx + sw * 0.5) / W
+            ny = (sy + sh * 0.5) / H
+            area_w = max(0.85, min(1.45, math.sqrt((sw * sh) / max(1.0, gallery_rect[2] * gallery_rect[3])) * 1.7))
+            _add_anchor(img, nx, ny, area_w)
+
+    ah, al, asat = raw_anchors[0][2]
+    base_l = max(0.20, min(0.34, 0.20 + al * 0.16)) if dark_mode else max(0.62, min(0.79, 0.60 + al * 0.18))
+    anchor_ref = (ah, base_l, max(0.30, min(0.55, asat * 0.88 + 0.12)))
+
+    points = []
+    for idx, (nx, ny, hls, w_pt) in enumerate(raw_anchors[:5]):
+        r, g, b = _harmonize_hls(hls, anchor_ref, dark_mode, pull_strength=0.04 if idx == 0 else 0.08)
+        points.append(dict(x=round(nx, 4), y=round(ny, 4), r=round(r / 255.0, 5), g=round(g / 255.0, 5), b=round(b / 255.0, 5), w=round(w_pt, 4)))
+
+    if has_hud:
+        hud_cx = (hud_rect[0] + hud_rect[2] * 0.36) / W
+        hud_top_hls = raw_anchors[0][2]
+        hud_bot_hls = raw_anchors[1][2] if len(raw_anchors) > 1 else raw_anchors[-1][2]
+        for hy_pos, src_hls in ((0.22, hud_top_hls), (0.82, hud_bot_hls)):
+            sh, _sl, ss = src_hls
+            hl_t = max(0.13, min(0.25, base_l - 0.05)) if dark_mode else min(0.83, base_l + 0.05)
+            hs_t = max(0.24, min(0.48, ss * 0.80 + 0.14))
+            hr, hg, hb = colorsys.hls_to_rgb(sh, hl_t, hs_t)
+            points.append(dict(x=round(hud_cx, 4), y=hy_pos, r=round(hr, 5), g=round(hg, 5), b=round(hb, 5), w=1.05))
+
+    # Evaluate effective HUD luminance analytically matching the HLSL RBF + left scrim
+    hud_right = (hud_rect[0] + hud_rect[2]) if has_hud else 0
+    fade_end = min(W, hud_right + max(180, int(W * 0.12))) if has_hud else 0
+    scrim_strength = 0.62 if has_hud else 0.0
+    max_a = ((0.44 if dark_mode else 0.50) * scrim_strength) if has_hud else 0.0
+    tint_rgb = (8.0, 12.0, 18.0) if dark_mode else (255.0, 255.0, 255.0)
+    aspect = W / max(1, H)
+    inv_2sig2 = 1.0 / (2.0 * 0.36 * 0.36)
+
+    eval_rect = hud_rect if has_hud else gallery_rect
+    samples = []
+    for sy_i in range(6):
+        ny = (eval_rect[1] + eval_rect[3] * (sy_i + 0.5) / 6.0) / H
+        for sx_i in range(4):
+            px_x = eval_rect[0] + eval_rect[2] * (sx_i + 0.5) / 4.0
+            nx = px_x / W
+            sr = sg = sb = sw_sum = 0.0
+            for pt in points:
+                dx = (nx - pt["x"]) * aspect
+                dy = ny - pt["y"]
+                wv = pt["w"] * math.exp(-(dx * dx + dy * dy) * inv_2sig2) + 1e-6
+                sr += pt["r"] * 255.0 * wv
+                sg += pt["g"] * 255.0 * wv
+                sb += pt["b"] * 255.0 * wv
+                sw_sum += wv
+            cr, cg, cb = sr / sw_sum, sg / sw_sum, sb / sw_sum
+            if px_x <= hud_right * 0.72:
+                a = max_a
+            else:
+                u = (px_x - hud_right * 0.72) / max(1.0, fade_end - hud_right * 0.72)
+                smooth = 1.0 - (3.0 * u * u - 2.0 * u * u * u)
+                a = max_a * max(0.0, smooth)
+            samples.append((
+                cr * (1.0 - a) + tint_rgb[0] * a,
+                cg * (1.0 - a) + tint_rgb[1] * a,
+                cb * (1.0 - a) + tint_rgb[2] * a,
+            ))
+    avg_hud_rgb = (
+        sum(p[0] for p in samples) / len(samples),
+        sum(p[1] for p in samples) / len(samples),
+        sum(p[2] for p in samples) / len(samples),
+    )
+    eff_lum = relative_luminance(avg_hud_rgb)
+
+    if dark_mode:
+        text_hex, muted_hex = "FFFFFF", "D6DFE8"
+        warning_hex, critical_hex = "FFCF70", "FF667D"
+        card_fill_alpha, card_stroke_alpha = 0.14, 0.52
+    else:
+        text_hex, muted_hex = "141A21", "384450"
+        warning_hex, critical_hex = "A15C00", "BE123C"
+        card_fill_alpha, card_stroke_alpha = 0.24, 0.44
+
+    fallback_theme = settings.get("theme", {})
+    raw_accent = extract_dominant_accent(srgb_images[0], fallback_theme.get("accent", "FF83AB"))
+    accent_hex = tune_accent_for_contrast(raw_accent, eff_lum, dark_mode)
+    text_cr = contrast_ratio(relative_luminance(hex_to_rgb(text_hex)), eff_lum)
+    accent_cr = contrast_ratio(relative_luminance(hex_to_rgb(accent_hex)), eff_lum)
+
+    gradient = dict(
+        dark_mode=dark_mode,
+        sigma=0.36,
+        hud_right_norm=round(hud_right / W, 5),
+        fade_end_norm=round(fade_end / W, 5),
+        scrim_max_alpha=round(max_a, 5),
+        anchors=points,
+    )
+    theme = dict(
+        mode="dark" if dark_mode else "light",
+        accent=accent_hex,
+        text=text_hex,
+        muted=muted_hex,
+        warning=warning_hex,
+        critical=critical_hex,
+        card_fill_alpha=card_fill_alpha,
+        card_stroke_alpha=card_stroke_alpha,
+        luminance=round(eff_lum, 4),
+        text_contrast=round(text_cr, 2),
+        accent_contrast=round(accent_cr, 2),
+    )
+    return gradient, theme
+
+
+# ---------------------------------------------------------------------------
+# Frame Preparation, Disk Asset Emission & Single-Slot Background Prefetcher
+# ---------------------------------------------------------------------------
+
+def cleanup_old_bundles(frames_dir: Path, keep: int = 8) -> None:
+    if not frames_dir.is_dir():
+        return
+    dirs = sorted(
+        (p for p in frames_dir.iterdir() if p.is_dir() and p.name.startswith("b_")),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    for stale in dirs[keep:]:
+        shutil.rmtree(stale, ignore_errors=True)
+
+
+def prepare_next_frame(
+    lib: MediaLibrary,
+    geocoder: ReverseGeocoder,
+    settings: dict,
+    cache: Path,
+    on_geo_resolved=None,
+    monitor: dict | None = None,
+    layout_mode: str = "hud_and_gallery",
+) -> dict:
+    t_start = time.perf_counter()
+    pf_cfg = settings.get("photo_frame", {})
+    if monitor is None:
+        monitor = query_primary_monitor()
+    mscale = monitor["scale"]
+    W, H = monitor["physical_w"], monitor["physical_h"]
+    hud_rect, gallery_rect = compute_layout_geometry(monitor, settings, layout_mode=layout_mode)
+    lang = str(pf_cfg.get("geocode_language") or "en")
+    include_videos = bool(pf_cfg.get("include_videos", False))
+    video_prob = float(pf_cfg.get("video_probability", 0.14))
+    radius_phys = max(16, round(22 * mscale))
+    mon_tag = re.sub(r"[^A-Za-z0-9]", "", monitor.get("connector", "D1"))
+    bundle_id = f"b_{mon_tag}_{int(time.time() * 1000)}_{random.randint(100, 999)}"
+    bundle_dir = cache / "frames" / bundle_id
+    bundle_dir.mkdir(parents=True, exist_ok=True)
+
+    choose_video = include_videos and bool(lib.videos) and (not lib.photos or random.random() < video_prob)
+    if choose_video:
+        picked = lib.pick_video()
+        if picked is not None:
+            entry, vinfo, still = picked
+            gradient, theme = compute_spatial_gradient_and_theme([still], [gallery_rect], monitor, settings, layout_mode=layout_mode)
+            fitted = ImageOps.contain(still, (gallery_rect[2], gallery_rect[3]), Image.Resampling.LANCZOS).convert("RGBA")
+            cw, ch = fitted.size
+            px = gallery_rect[0] + (gallery_rect[2] - cw) // 2
+            py = gallery_rect[1] + (gallery_rect[3] - ch) // 2
+
+            base_raw = bundle_dir / "still_0.rgba"
+            atomic_write_bytes(base_raw, fitted.tobytes())
+
+            meta = extract_video_metadata(
+                Path(entry["path"]), vinfo, geocoder, lang,
+                allow_network=False, on_geo_resolved=on_geo_resolved,
+            )
+            slot_phys = dict(x=px, y=py, w=cw, h=ch)
+            slot_logical = dict(x=round(px / mscale), y=round(py / mscale), w=round(cw / mscale), h=round(ch / mscale))
+            meta["slot"] = slot_logical
+            meta["slot_phys"] = slot_phys
+            meta["base_rgba_path"] = str(base_raw)
+            meta["base_w"] = cw
+            meta["base_h"] = ch
+            meta["colorspace"] = "srgb"
+            meta["gainmap_path"] = ""
+
+            payload = dict(
+                version=5,
+                bundle_id=bundle_id,
+                updated_at=0.0,
+                mode="video",
+                layout_mode=layout_mode,
+                monitor=monitor["connector"],
+                width=W,
+                height=H,
+                scale=mscale,
+                hud_rect_phys=dict(x=hud_rect[0], y=hud_rect[1], w=hud_rect[2], h=hud_rect[3]),
+                radius_phys=radius_phys,
+                crossfade_ms=int(pf_cfg.get("crossfade_ms", 1400)),
+                gradient=gradient,
+                theme=theme,
+                video=dict(
+                    path=entry["path"],
+                    is_still=False,
+                    muted=True,
+                    duration=meta["duration"],
+                    slot=slot_logical,
+                    slot_phys=slot_phys,
+                    radius=round(radius_phys / mscale),
+                    hdr_video_mode=str(pf_cfg.get("hdr_video_mode") or "tonemap"),
+                ),
+                items=[meta],
+            )
+            return dict(payload=payload, prep_ms=round((time.perf_counter() - t_start) * 1000.0, 1))
+
+    weights = pf_cfg.get("count_weights")
+    if not (isinstance(weights, list) and len(weights) == 5 and sum(weights) > 0):
+        weights = [25, 35, 25, 10, 5]
+    count = random.choices([1, 2, 3, 4, 5], weights=weights, k=1)[0]
+    picked_photos = lib.pick_photos(count)
+    if not picked_photos:
+        raise RuntimeError("No readable photos found in source directory")
+
+    gap_phys = max(14, round(20 * mscale))
+    ordered, slots = solve_collage(picked_photos, gallery_rect, gap_phys)
+    gradient, theme = compute_spatial_gradient_and_theme(
+        [it["srgb"] for it in ordered], slots, monitor, settings, layout_mode=layout_mode
+    )
+
+    items_meta = []
+    for idx, (it, (sx, sy, sw, sh)) in enumerate(zip(ordered, slots)):
+        fitted = ImageOps.contain(it["base"], (sw, sh), Image.Resampling.LANCZOS).convert("RGBA")
+        cw, ch = fitted.size
+        px = sx + (sw - cw) // 2
+        py = sy + (sh - ch) // 2
+
+        base_raw = bundle_dir / f"card_{idx}.rgba"
+        atomic_write_bytes(base_raw, fitted.tobytes())
+
+        gm_path_str = ""
+        is_hdr = False
+        if it["gainmap"] is not None:
+            gm_resized = it["gainmap"].convert("L").resize((cw, ch), Image.Resampling.LANCZOS)
+            gm_raw = bundle_dir / f"card_{idx}.gain"
+            atomic_write_bytes(gm_raw, gm_resized.tobytes())
+            gm_path_str = str(gm_raw)
+            is_hdr = True
+
+        meta = extract_photo_metadata(
+            Path(it["entry"]["path"]),
+            geocoder,
+            lang,
+            allow_network=False,
+            on_geo_resolved=on_geo_resolved,
+            img_size=it["orig_size"],
+            is_hdr=is_hdr,
+        )
+        slot_phys = dict(x=px, y=py, w=cw, h=ch)
+        slot_logical = dict(x=round(px / mscale), y=round(py / mscale), w=round(cw / mscale), h=round(ch / mscale))
+        meta["slot"] = slot_logical
+        meta["slot_phys"] = slot_phys
+        meta["base_rgba_path"] = str(base_raw)
+        meta["base_w"] = cw
+        meta["base_h"] = ch
+        meta["colorspace"] = it["colorspace"]
+        meta["gainmap_path"] = gm_path_str
+        items_meta.append(meta)
+
+    payload = dict(
+        version=5,
+        bundle_id=bundle_id,
+        updated_at=0.0,
+        mode="collage",
+        layout_mode=layout_mode,
+        monitor=monitor["connector"],
+        width=W,
+        height=H,
+        scale=mscale,
+        hud_rect_phys=dict(x=hud_rect[0], y=hud_rect[1], w=hud_rect[2], h=hud_rect[3]),
+        radius_phys=radius_phys,
+        crossfade_ms=int(pf_cfg.get("crossfade_ms", 1400)),
+        gradient=gradient,
+        theme=theme,
+        video=None,
+        items=items_meta,
+    )
+    return dict(payload=payload, prep_ms=round((time.perf_counter() - t_start) * 1000.0, 1))
+
+
+class FramePrefetcher:
+    def __init__(self, lib: MediaLibrary, geocoder: ReverseGeocoder, cache: Path, on_geo_resolved, monitor: dict, layout_mode: str):
+        self.lib = lib
+        self.geocoder = geocoder
+        self.cache = cache
+        self.on_geo_resolved = on_geo_resolved
+        self.monitor = monitor
+        self.layout_mode = layout_mode
+        self._lock = threading.Lock()
+        self._ready: dict | None = None
+        self._thread: threading.Thread | None = None
+
+    def configure(self, monitor: dict, layout_mode: str) -> None:
+        with self._lock:
+            if monitor["connector"] != self.monitor["connector"] or layout_mode != self.layout_mode or monitor["physical_w"] != self.monitor["physical_w"]:
+                self.monitor = monitor
+                self.layout_mode = layout_mode
+                self._ready = None
+
+    def start(self, settings: dict) -> None:
+        with self._lock:
+            if self._ready is not None or (self._thread and self._thread.is_alive()):
+                return
+            snap = json.loads(json.dumps(settings))
+            mon = dict(self.monitor)
+            lmode = self.layout_mode
+            t = threading.Thread(target=self._worker, args=(snap, mon, lmode), daemon=True, name=f"luminadesk-prefetch-{mon['connector']}")
+            self._thread = t
+            t.start()
+
+    def _worker(self, settings: dict, mon: dict, lmode: str) -> None:
+        try:
+            bundle = prepare_next_frame(
+                self.lib, self.geocoder, settings, self.cache,
+                on_geo_resolved=self.on_geo_resolved, monitor=mon, layout_mode=lmode,
+            )
+            with self._lock:
+                if self.layout_mode == lmode and self.monitor["connector"] == mon["connector"]:
+                    self._ready = bundle
+            LOG.info("Prefetched %s (%s) in %.1f ms", mon["connector"], lmode, bundle["prep_ms"])
+        except Exception as err:
+            LOG.debug("Prefetch failed for %s: %s", mon["connector"], err)
+
+    def take(self, settings: dict) -> dict:
+        with self._lock:
+            ready = self._ready
+            self._ready = None
+            t = self._thread
+            mon = dict(self.monitor)
+            lmode = self.layout_mode
+        if ready is not None:
+            return ready
+        if t and t.is_alive():
+            t.join(timeout=8.0)
+            with self._lock:
+                ready = self._ready
+                self._ready = None
+            if ready is not None:
+                return ready
+        return prepare_next_frame(
+            self.lib, self.geocoder, settings, self.cache,
+            on_geo_resolved=self.on_geo_resolved, monitor=mon, layout_mode=lmode,
+        )
+
+
+def monitor_frame_path(cache: Path, connector: str) -> Path:
+    safe = re.sub(r"[^A-Za-z0-9_-]", "", connector) or "DISPLAY1"
+    return cache / f"frame_{safe}.json"
+
+
+def resolve_monitor_modes(settings: dict, monitors: list[dict]) -> dict[str, str]:
+    cfg_mons = settings.get("monitors") or {}
+    modes: dict[str, str] = {}
+    for m in monitors:
+        name = m["connector"]
+        entry = cfg_mons.get(name)
+        if isinstance(entry, dict) and entry.get("mode") in ("hud_and_gallery", "gallery_only", "off"):
+            modes[name] = entry["mode"]
+        else:
+            modes[name] = "hud_and_gallery" if m["primary"] else "off"
+    return modes
+
+
+def _poll_ctrl_commands(ctrl_dir: Path) -> list[str]:
+    cmds = []
+    if not ctrl_dir.is_dir():
+        return cmds
+    for p in sorted(ctrl_dir.glob("cmd_*.txt")):
+        try:
+            txt = p.read_text(encoding="utf-8").strip()
+            p.unlink(missing_ok=True)
+            if txt:
+                cmds.append(txt)
+        except OSError:
+            pass
+    return cmds
+
+
+def send_control(cache: Path, cmd: str) -> int:
+    ctrl_dir = cache / "ctrl"
+    ctrl_dir.mkdir(parents=True, exist_ok=True)
+    target = ctrl_dir / f"cmd_{int(time.time() * 1000)}_{random.randint(100, 999)}.txt"
+    atomic_write(target, cmd.strip() + "\n")
+    return 0
+
+
+def run_daemon(root: Path, cache: Path, once: bool = False) -> None:
+    cache.mkdir(parents=True, exist_ok=True)
+    ctrl_dir = cache / "ctrl"
+    ctrl_dir.mkdir(parents=True, exist_ok=True)
+    settings_path = root / "config" / "settings.json"
+    geocoder = ReverseGeocoder(cache / "geocode_cache.json")
+    lib = MediaLibrary()
+
+    payload_lock = threading.Lock()
+    current_payloads: dict[str, dict] = {}
+    prefetchers: dict[str, FramePrefetcher] = {}
+    deadlines: dict[str, float] = {}
+    stopped = False
+
+    def stop(*_):
+        nonlocal stopped
+        stopped = True
+
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGTERM, stop)
+        signal.signal(signal.SIGINT, stop)
+
+    def make_geo_cb(mon_name: str, is_primary: bool):
+        def _cb(geo_key: str, place: str):
+            with payload_lock:
+                cur = current_payloads.get(mon_name)
+                if not cur:
+                    return
+                changed = False
+                for it in cur.get("items") or []:
+                    if it.get("geo_key") == geo_key and it.get("location") != place:
+                        it["location"] = place
+                        changed = True
+                if changed:
+                    txt = json.dumps(cur, ensure_ascii=False, indent=2) + "\n"
+                    atomic_write(monitor_frame_path(cache, mon_name), txt)
+                    if is_primary:
+                        atomic_write(cache / "frame.json", txt)
+        return _cb
+
+    last_settings_mt = 0.0
+    settings = read_json(settings_path) or {}
+    monitors = query_all_monitors()
+    modes = resolve_monitor_modes(settings, monitors)
+
+    def _commit_monitor(mon: dict, lmode: str, cfg: dict):
+        name = mon["connector"]
+        pf_inst = prefetchers.get(name)
+        if pf_inst is None:
+            pf_inst = FramePrefetcher(lib, geocoder, cache, make_geo_cb(name, mon["primary"]), mon, lmode)
+            prefetchers[name] = pf_inst
+        else:
+            pf_inst.configure(mon, lmode)
+
+        t_c = time.perf_counter()
+        bundle = pf_inst.take(cfg)
+        payload = bundle["payload"]
+        payload["updated_at"] = time.time()
+        txt = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+        with payload_lock:
+            current_payloads[name] = payload
+            atomic_write(monitor_frame_path(cache, name), txt)
+            if mon["primary"]:
+                atomic_write(cache / "frame.json", txt)
+        cleanup_old_bundles(cache / "frames", keep=10)
+        LOG.info(
+            "Committed %s [%s] (%d items, HDR=%s) in %.1f ms (prep %.1f ms)",
+            name, lmode, len(payload["items"]),
+            any(it.get("is_hdr") for it in payload["items"]),
+            (time.perf_counter() - t_c) * 1000.0, bundle["prep_ms"],
+        )
+        if not once:
+            pf_inst.start(cfg)
+
+    def _commit_synced(active_mons: list[dict], cfg: dict):
+        """Generate ONE shared media group and lay it out cleanly for every active monitor."""
+        if not active_mons:
+            return
+        prim = next((m for m in active_mons if m["primary"]), active_mons[0])
+        prim_name = prim["connector"]
+        prim_mode = modes.get(prim_name, "hud_and_gallery")
+        _commit_monitor(prim, prim_mode, cfg)
+        base_payload = current_payloads.get(prim_name)
+        if not base_payload:
+            return
+        base_items = base_payload.get("items") or []
+        is_vid = (base_payload.get("mode") == "video")
+        for m in active_mons:
+            name = m["connector"]
+            if name == prim_name:
+                continue
+            lmode = modes.get(name, "gallery_only")
+            try:
+                W, H = m["physical_w"], m["physical_h"]
+                mscale = m["scale"]
+                hud_rect, gallery_rect = compute_layout_geometry(m, cfg, layout_mode=lmode)
+                radius_phys = max(16, round(22 * mscale))
+                mon_tag = re.sub(r"[^A-Za-z0-9]", "", name)
+                bid = f"b_{mon_tag}_{int(time.time() * 1000)}_{random.randint(100, 999)}"
+                bdir = cache / "frames" / bid
+                bdir.mkdir(parents=True, exist_ok=True)
+                if is_vid and base_items:
+                    vpath = Path(base_items[0]["path"])
+                    vinfo = probe_video_info(vpath)
+                    still = extract_video_frame(vpath, vinfo)
+                    gradient, theme = compute_spatial_gradient_and_theme([still], [gallery_rect], m, cfg, layout_mode=lmode)
+                    fitted = ImageOps.contain(still, (gallery_rect[2], gallery_rect[3]), Image.Resampling.LANCZOS).convert("RGBA")
+                    cw, ch = fitted.size
+                    px = gallery_rect[0] + (gallery_rect[2] - cw) // 2
+                    py = gallery_rect[1] + (gallery_rect[3] - ch) // 2
+                    braw = bdir / "still_0.rgba"
+                    atomic_write_bytes(braw, fitted.tobytes())
+                    meta = dict(base_items[0])
+                    slot_phys = dict(x=px, y=py, w=cw, h=ch)
+                    slot_log = dict(x=round(px / mscale), y=round(py / mscale), w=round(cw / mscale), h=round(ch / mscale))
+                    meta.update(slot=slot_log, slot_phys=slot_phys, base_rgba_path=str(braw), base_w=cw, base_h=ch)
+                    vid_obj = dict(base_payload["video"], slot=slot_log, slot_phys=slot_phys, radius=round(radius_phys / mscale))
+                    payload = dict(
+                        base_payload, bundle_id=bid, updated_at=time.time(), layout_mode=lmode,
+                        monitor=name, width=W, height=H, scale=mscale,
+                        hud_rect_phys=dict(x=hud_rect[0], y=hud_rect[1], w=hud_rect[2], h=hud_rect[3]),
+                        radius_phys=radius_phys, gradient=gradient, theme=theme, video=vid_obj, items=[meta],
+                    )
+                else:
+                    decoded = []
+                    for bi in base_items:
+                        p = Path(bi["path"])
+                        srgb_img, base_img, gm, cs = decode_photo_with_hdr(p)
+                        decoded.append(dict(entry={"path": str(p)}, srgb=srgb_img, base=base_img, gainmap=gm, colorspace=cs, orig_size=base_img.size, aspect=base_img.size[0] / max(1, base_img.size[1]), orig_meta=bi))
+                    if not decoded:
+                        continue
+                    gap_phys = max(14, round(20 * mscale))
+                    ordered, slots = solve_collage(decoded, gallery_rect, gap_phys)
+                    gradient, theme = compute_spatial_gradient_and_theme([it["srgb"] for it in ordered], slots, m, cfg, layout_mode=lmode)
+                    items_meta = []
+                    for idx_i, (it, (sx, sy, sw, sh)) in enumerate(zip(ordered, slots)):
+                        fitted = ImageOps.contain(it["base"], (sw, sh), Image.Resampling.LANCZOS).convert("RGBA")
+                        cw, ch = fitted.size
+                        px = sx + (sw - cw) // 2
+                        py = sy + (sh - ch) // 2
+                        braw = bdir / f"card_{idx_i}.rgba"
+                        atomic_write_bytes(braw, fitted.tobytes())
+                        gm_str = ""
+                        if it["gainmap"] is not None:
+                            graw = bdir / f"card_{idx_i}.gain"
+                            atomic_write_bytes(graw, it["gainmap"].convert("L").resize((cw, ch), Image.Resampling.LANCZOS).tobytes())
+                            gm_str = str(graw)
+                        meta = dict(it["orig_meta"])
+                        slot_phys = dict(x=px, y=py, w=cw, h=ch)
+                        slot_log = dict(x=round(px / mscale), y=round(py / mscale), w=round(cw / mscale), h=round(ch / mscale))
+                        meta.update(slot=slot_log, slot_phys=slot_phys, base_rgba_path=str(braw), base_w=cw, base_h=ch, gainmap_path=gm_str)
+                        items_meta.append(meta)
+                    payload = dict(
+                        base_payload, bundle_id=bid, updated_at=time.time(), layout_mode=lmode,
+                        monitor=name, width=W, height=H, scale=mscale,
+                        hud_rect_phys=dict(x=hud_rect[0], y=hud_rect[1], w=hud_rect[2], h=hud_rect[3]),
+                        radius_phys=radius_phys, gradient=gradient, theme=theme, video=None, items=items_meta,
+                    )
+                txt = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+                with payload_lock:
+                    current_payloads[name] = payload
+                    atomic_write(monitor_frame_path(cache, name), txt)
+            except Exception as err:
+                LOG.error("Failed synced frame for %s: %s", name, err)
+
+    while not stopped:
+        if settings_path.is_file():
+            mt = settings_path.stat().st_mtime
+            if mt != last_settings_mt:
+                last_settings_mt = mt
+                new_s = read_json(settings_path)
+                if isinstance(new_s, dict):
+                    settings = new_s
+                    monitors = query_all_monitors()
+                    new_modes = resolve_monitor_modes(settings, monitors)
+                    for m in monitors:
+                        mn = m["connector"]
+                        if new_modes.get(mn) != modes.get(mn):
+                            deadlines[mn] = 0.0
+                    modes = new_modes
+
+        pf_cfg = settings.get("photo_frame", {})
+        raw_src = str(pf_cfg.get("source_dir") or "assets/demo/photos")
+        src = Path(raw_src)
+        if not src.is_absolute():
+            src = (root / src).resolve()
+        if not src.is_dir():
+            LOG.warning("Source directory not found: %s", src)
+            if once:
+                raise RuntimeError(f"Source directory not found: {src}")
+            time.sleep(5)
+            continue
+
+        if lib.source_dir != src or (not lib.photos and not lib.videos):
+            lib.scan(src)
+
+        interval = max(15.0, float(pf_cfg.get("interval_seconds", 300)))
+        now = time.monotonic()
+
+        # Process control commands (next [MONITOR] / reload)
+        for raw in _poll_ctrl_commands(ctrl_dir):
+            parts = raw.split()
+            cmd = parts[0] if parts else ""
+            if cmd == "next":
+                if len(parts) >= 2:
+                    deadlines[parts[1]] = 0.0
+                else:
+                    for m in monitors:
+                        if modes.get(m["connector"]) != "off":
+                            deadlines[m["connector"]] = 0.0
+            elif cmd == "reload":
+                last_settings_mt = 0.0
+                for m in monitors:
+                    deadlines[m["connector"]] = 0.0
+
+        sync_gallery = bool((settings.get("monitors") or {}).get("sync_gallery", False))
+        active_mons = [m for m in monitors if modes.get(m["connector"], "off") != "off"]
+        if sync_gallery and len(active_mons) > 1:
+            if once or any(now >= deadlines.get(m["connector"], 0.0) for m in active_mons):
+                try:
+                    _commit_synced(active_mons, settings)
+                except Exception as err:
+                    LOG.error("Failed synced compose: %s", err)
+                nxt = time.monotonic() + interval
+                for m in active_mons:
+                    deadlines[m["connector"]] = nxt
+        else:
+            for m in active_mons:
+                mn = m["connector"]
+                lmode = modes.get(mn, "off")
+                if once or now >= deadlines.get(mn, 0.0):
+                    try:
+                        _commit_monitor(m, lmode, settings)
+                    except Exception as err:
+                        LOG.error("Failed to compose frame for %s: %s", mn, err)
+                    deadlines[mn] = time.monotonic() + interval
+
+        if once:
+            return
+        time.sleep(0.12)
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description="LuminaDesk Windows Gallery Engine")
+    p.add_argument("--root", type=Path, default=ROOT)
+    p.add_argument("--cache", type=Path, default=default_cache_dir())
+    group = p.add_mutually_exclusive_group()
+    group.add_argument("--once", action="store_true", help="Generate one frame bundle and exit")
+    group.add_argument("--next", action="store_true", help="Advance running daemon to next group")
+    args = p.parse_args()
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    try:
+        if args.next:
+            return send_control(args.cache, "next")
+        run_daemon(args.root.resolve(), args.cache, once=args.once)
+        return 0
+    except Exception as err:
+        LOG.error("%s", err)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

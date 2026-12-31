@@ -1,0 +1,91 @@
+{
+  "display": {
+    "monitor": "primary",
+    "alignment": "middle_left",
+    "gap_x": 60,
+    "gap_y": 0,
+    "scale": "auto"
+  },
+  "monitors": {
+    "DISPLAY1": {
+      "mode": "hud_and_gallery"
+    },
+    "DISPLAY2": {
+      "mode": "gallery_only"
+    },
+    "sync_gallery": false
+  },
+  "glass": {
+    "style": "regular"
+  },
+  "taskbar": {
+    "style": "default"
+  },
+  "weather": {
+    "enabled": true,
+    "latitude": 25.0330,
+    "longitude": 121.5654,
+    "model": "jma_seamless",
+    "refresh_seconds": 120,
+    "stale_seconds": 1800
+  },
+  "network": {
+    "interface": "auto"
+  },
+  "temperature": {
+    "provider": "auto",
+    "fallback_metric": "clock"
+  },
+  "music": {
+    "enabled": true,
+    "player": "auto",
+    "refresh_seconds": 2
+  },
+  "alerts": {
+    "cpu": {
+      "warning": 80,
+      "critical": 95,
+      "hold_seconds": 5,
+      "hysteresis": 5
+    },
+    "ram": {
+      "warning": 85,
+      "critical": 95,
+      "hold_seconds": 3,
+      "hysteresis": 3
+    },
+    "temperature": {
+      "warning": 80,
+      "critical": 90,
+      "hold_seconds": 3,
+      "hysteresis": 3
+    }
+  },
+  "theme": {
+    "accent": "FF83AB",
+    "warning": "FFCF70",
+    "critical": "FF667D",
+    "text": "FFFFFF",
+    "muted": "CFD7DD"
+  },
+  "photo_frame": {
+    "enabled": true,
+    "source_dir": "assets/demo/photos",
+    "interval_seconds": 300,
+    "include_videos": true,
+    "video_probability": 0.18,
+    "count_weights": [
+      25,
+      35,
+      25,
+      10,
+      5
+    ],
+    "adaptive_theme": true,
+    "backdrop_style": "spatial_gradient",
+    "hdr_output": "auto",
+    "hdr_video_mode": "tonemap",
+    "geocode_language": "en",
+    "crossfade_ms": 1400
+  }
+}
