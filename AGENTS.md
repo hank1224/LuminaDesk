@@ -1,0 +1,117 @@
+# AGENTS.md — LuminaDesk Automated Setup & Operations Runbook
+
+> **Audience**: AI Coding Agents (Antigravity, Claude Code, Cursor, Codex, Gemini CLI).  
+> Human users are directed to [README.md](README.md). Follow this runbook step-by-step when asked to install, configure, troubleshoot, or verify **LuminaDesk**.
+
+---
+
+## 1. Hard Safety & Environment Constraints (Read First)
+
+1. **Windows 11 Smart App Control (SAC) Compliance**:
+   - **NEVER** compile or run unsigned local `.exe` / `.dll` binaries (e.g., `rustc`, `cl.exe`, PyInstaller, or unsigned `uv` shims), as SAC blocks them with `0xc0e90002` / error `4551`.
+   - **ALWAYS** use the official PSF-signed **Python 3.12** installer from python.org (`py -3.12 -m venv .venv`).
+2. **Anti-Cheat & Driver Safety**:
+   - **NEVER** install or load `WinRing0` (conflicts with Riot Vanguard / EAC and triggers Defender).
+   - For AMD Ryzen real CPU temperature (`Tctl`), use **ONLY** Microsoft WHQL-signed **PawnIO** (`scripts/setup_pawnio_and_cleanup.ps1 -SkipUninstall`), which runs cleanly under a SYSTEM Scheduled Task without UAC popups or 12-hour limits.
+   - Without PawnIO, LuminaDesk natively displays driverless CPU clock speed (`GHz`) via `powrprof.dll` — never block installation on driver setup.
+3. **Privacy & Git Hygiene**:
+   - **NEVER** commit `config/settings.json`, `config/api_keys.json`, personal photo paths, personal GPS coordinates, or screenshots containing user photos.
+   - Keep `config/settings.example.json` and `config/api_keys.example.json` free of secrets/PII.
+4. **Windows Shell Rules**:
+   - Remember Windows PowerShell 5.1 does not support `&&`; chain commands with `;` and check `$LASTEXITCODE`.
+   - `winget` user-scope packages must be run in a **non-admin** PowerShell; PawnIO installation requires an **Administrator** PowerShell.
+
+---
+
+## 2. Step-by-Step Windows 11 Installation Procedure
+
+### Step 1 — Clone & Verify Python 3.12
+Check if the repository is already cloned; if not, clone it:
+```powershell
+git clone https://github.com/hank1224/LuminaDesk.git
+cd LuminaDesk
+```
+Verify official Python 3.12 is available:
+```powershell
+py -3.12 --version
+```
+If Python 3.12 is missing, instruct the user (or run in a non-admin shell) to install official Python 3.12:
+```powershell
+winget install --id Python.Python.3.12 -e --source winget
+```
+
+### Step 2 — Create Virtual Environment & Install Signed Wheels
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install --upgrade pip
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+Required packages (`requirements.txt`): `pillow`, `pillow-heif`, `pytest`.
+
+### Step 3 — Discover User's Photo Folder & Personalize `config/settings.json`
+1. Copy the template if `config/settings.json` does not exist yet:
+   ```powershell
+   if (-not (Test-Path .\config\settings.json)) { Copy-Item .\config\settings.example.json .\config\settings.json }
+   ```
+2. Probe common local **iCloud Photos** directories (read-only check):
+   - `$env:USERPROFILE\Pictures\iCloud Photos\Photos`
+   - `D:\Pictures\iCloud Photos\Photos`
+   - `D:\Photos\iCloud Photos\Photos`
+   - `$env:USERPROFILE\Pictures`
+3. Ask the user concisely to confirm:
+   - Which photo/iCloud folder path to use (or keep built-in `assets/demo/photos` for a quick test).
+   - Multi-monitor layout preference (`DISPLAY1`: `hud_and_gallery`, `DISPLAY2`: `gallery_only` with zero HUD/zero whitespace, or `off`; independent vs synced groups).
+   - Weather coordinates (latitude/longitude) — works zero-key globally via **Open-Meteo**; if the user is in Taiwan and wants CWA + MOENV AQI/PM2.5, copy `config/api_keys.example.json` to `config/api_keys.json` and let the user fill in their own keys locally.
+   - Whether to enable Windows login auto-start (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\LuminaDesk`).
+
+### Step 4 — Automated Self-Verification (Mandatory Before Launch)
+Run the unit test suite and the end-to-end GPU visual verification script:
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\test_core.py -v
+.\.venv\Scripts\python.exe scripts\verify_visual_win.py
+```
+**Pass criteria**:
+- All tests in `tests/test_core.py` pass (`0` failures).
+- `verify_visual_win.py` exits `0` and logs:
+  - Per-monitor HDR calibration (`SDR=XXXnits (X.XXx)` on HDR monitors, `1.00x` on SDR monitors).
+  - `gallery_only` monitors have `hud_rect=[0, 0, 0, 0]`.
+  - `%LOCALAPPDATA%\LuminaDesk\cache\verify_zorder.json` confirms `[Z=0] SHELLDLL_DefView` sits **above** all `LuminaDeskHost` (`transparent: true`) windows.
+  - Backbuffer screenshots `verify_DISPLAY*.png` are generated cleanly.
+
+### Step 5 — Register Auto-Start (If Approved) & Launch
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\install_autostart.ps1
+powershell -ExecutionPolicy Bypass -File .\scripts\start_luminadesk.ps1
+```
+Inform the user that they can double-click or right-click the **LuminaDesk** system tray icon (`Settings...`) at any time to adjust monitors, glass style (`regular` / `clear` / `frosted`), video probability, HDR mode, or taskbar `Acrylic` with instant hot-reload.
+
+### Step 6 — Optional Enhancements
+- **AMD Ryzen Real CPU Temperature (`Tctl`)**: Have the user run ONCE in an **Administrator PowerShell**:
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File .\scripts\setup_pawnio_and_cleanup.ps1 -SkipUninstall
+  ```
+- **10-bit HLG / Dolby Vision HDR Video Tonemapping**: Native Windows Media Foundation (`video_win.py`) already plays `.MOV` / `.MP4` with zero external tools. For 10-bit HDR video tonemapping, optionally install FFmpeg in a **non-admin** PowerShell:
+  ```powershell
+  winget install --id Gyan.FFmpeg -e --source winget
+  ```
+- **Fully Transparent Win11 26H2 Taskbar**: Built-in `Acrylic` works natively on Win11 26H2 (`Build 26300`); for full `Clear` transparency (which Win11 26H2 XAML overrides), recommend keeping LuminaDesk taskbar on `default` and pairing with Microsoft Store signed **TranslucentTB**.
+
+---
+
+## 3. Troubleshooting Cheat Sheet for Agents
+
+| Symptom | Diagnostic File / Check | Fix |
+| :--- | :--- | :--- |
+| App didn't appear after boot | `%LOCALAPPDATA%\LuminaDesk\cache\luminadesk.log` | Verify `HKCU\...\Run\LuminaDesk` points to `.venv\Scripts\pythonw.exe` + `core\gpu_shell.py`. |
+| Desktop icons / right-click blocked | `%LOCALAPPDATA%\LuminaDesk\cache\verify_zorder.json` | Confirm `LuminaDeskHost` has `WS_EX_TRANSPARENT` and sits below `SHELLDLL_DefView` with DirectComposition `topmost=False`. |
+| HDR monitor looks dimmer than SDR | `luminadesk.log` (`SDR=...nits`) | Ensure `gpu_shell.py` passes `sdr_white_scale = sdr_white_nits / 80.0` to all 4 HLSL passes; user can also toggle `HDR 輸出` in Settings. |
+| Music text shows garbled CJK | `core/smtc_win.py` | Must use UTF-8 Base64 (`B64:...`) over PowerShell stdout to bypass Windows OEM codepages (CP950/CP932). |
+| Settings changes don't apply | `%LOCALAPPDATA%\LuminaDesk\cache\reload.req` | Ensure running `gpu_shell.py` sees `reload.req` and `photoframe_win.py` receives `ctrl/cmd_*.txt` (`reload`). |
+
+---
+
+## 4. Platform Expansion Guidelines (macOS & Linux)
+
+When implementing the **macOS** (`platforms/macos/`) or **Linux** (`platforms/linux/`) native GPU shells:
+- Preserve the exact JSON contracts in [docs/architecture.md](docs/architecture.md) (`state.json` and `frame_<monitor>.json`).
+- Port `assets/shaders/luminadesk.hlsl` faithfully to Metal (`luminadesk.metal`) or GLSL so Apple Liquid Glass refraction, WCAG AA tint floors, and spatial RBF gradients remain visually identical across all three platforms.

@@ -1,23 +1,24 @@
 #!/usr/bin/env python3
-"""Record LuminaDesk public showcase GIF & high-res screenshots using public demo photos.
+"""Record LuminaDesk public showcase GIF (Red -> Blue -> Green ambient loop) & PNG previews.
 
-Runs the real D3D11 + Apple Liquid Glass GPU renderer offscreen/hidden with ONLY
-public photos from assets/demo/photos/ and clean synthetic telemetry/music state,
-so zero personal data ever enters assets/demo/.
+Uses the real D3D11 + Apple Liquid Glass GPU renderer with ONLY public photos in
+assets/demo/photos/ and clean synthetic telemetry/music state (zero personal data).
+Encodes the final GIF with FFmpeg two-pass palettegen/paletteuse for zero banding,
+true-to-life exposure, and seamless Red -> Blue -> Green -> Red looping.
 """
 from __future__ import annotations
 
 import ctypes
-from ctypes import wintypes
 import json
 import math
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
 
-from PIL import Image, ImageGrab
+from PIL import Image, ImageGrab, ImageOps
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "core"))
@@ -31,14 +32,15 @@ DEMO_DIR = ROOT / "assets" / "demo"
 DEMO_PHOTOS = DEMO_DIR / "photos"
 
 DEMO_LOCATIONS = {
-    "demo_01_kyoto.jpg": "Kyoto, Japan",
-    "demo_02_alps.jpg": "Lauterbrunnen, Switzerland",
-    "demo_03_coast.jpg": "Big Sur, California",
-    "demo_04_forest.jpg": "Mount Fuji, Japan",
-    "demo_05_sunset.jpg": "Reykjavik, Iceland",
-    "demo_06_canyon.jpg": "Grand Canyon, Arizona",
-    "demo_07_ocean.jpg": "Taipei, Taiwan",
-    "demo_08_lake.jpg": "Chamonix, France",
+    "red_01_autumn.jpg": "Kyoto, Japan",
+    "red_02_sunset.jpg": "Tamsui, Taipei",
+    "red_03_torii.jpg": "Fushimi Inari, Kyoto",
+    "blue_01_ocean.jpg": "Okinawa, Japan",
+    "blue_02_glacier.jpg": "Lauterbrunnen, Switzerland",
+    "blue_03_night.jpg": "Paris, France",
+    "green_01_forest.jpg": "Alishan, Taiwan",
+    "green_02_falls.jpg": "Columbia River Gorge, USA",
+    "green_03_tea.jpg": "Nantou, Taiwan",
 }
 
 
@@ -69,7 +71,6 @@ def _build_bundle(photo_names: list[str], mon: dict, layout_mode: str, cfg: dict
 
     items_meta = []
     for idx, (it, (sx, sy, sw, sh)) in enumerate(zip(ordered, slots)):
-        from PIL import ImageOps
         fitted = ImageOps.contain(it["base"], (sw, sh), Image.Resampling.LANCZOS).convert("RGBA")
         cw, ch = fitted.size
         px = sx + (sw - cw) // 2
@@ -80,7 +81,7 @@ def _build_bundle(photo_names: list[str], mon: dict, layout_mode: str, cfg: dict
             Path(it["entry"]["path"]), geo, "en", allow_network=False, img_size=it["orig_size"], is_hdr=False
         )
         meta["location"] = DEMO_LOCATIONS.get(it["entry"]["name"], "Taipei, Taiwan")
-        meta["is_hdr"] = (idx % 2 == 0)
+        meta["is_hdr"] = True
         slot_phys = dict(x=px, y=py, w=cw, h=ch)
         slot_log = dict(x=round(px / mscale), y=round(py / mscale), w=round(cw / mscale), h=round(ch / mscale))
         meta.update(
@@ -137,150 +138,155 @@ def _make_demo_music() -> dict:
     }
 
 
-def _create_hidden_hwnd(w: int, h: int) -> int:
+def _create_hidden_hwnd(w: int, h: int):
     u32 = gs.u32
     k32 = gs.k32
     hinst = k32.GetModuleHandleW(None)
     cls = "LuminaDeskDemoCapture"
     cb = gs.WNDPROC(lambda hwnd, msg, wp, lp: u32.DefWindowProcW(hwnd, msg, wp, lp))
-    _keep = cb
     u32.RegisterClassExW(ctypes.byref(gs.WNDCLASSEXW(
         cbSize=ctypes.sizeof(gs.WNDCLASSEXW), lpfnWndProc=cb, hInstance=hinst, lpszClassName=cls,
     )))
     hwnd = u32.CreateWindowExW(0x00200000 | 0x00000080, cls, "LuminaDeskDemo", 0x80000000, -4000, -4000, w, h, None, None, hinst, None)
-    return hwnd, _keep
+    return hwnd, cb
 
 
 def record_gpu_demos() -> None:
     cfg = json.loads((ROOT / "config" / "settings.example.json").read_text(encoding="utf-8"))
-    cfg["photo_frame"]["hdr_output"] = "off"  # Render clean 1:1 sRGB for web/GitHub GIF & PNGs
+    cfg["photo_frame"]["hdr_output"] = "off"  # Render exact sRGB for web/GitHub previews
     fonts_dir = ROOT / "assets" / "fonts"
     state = _make_demo_state()
     music = _make_demo_music()
 
     with tempfile.TemporaryDirectory(prefix="luminadesk_demo_") as tmp:
         work = Path(tmp)
+        frames_dir = work / "gif_frames"
+        frames_dir.mkdir(parents=True, exist_ok=True)
 
-        # ---- 1. Primary Monitor (1920x1080 @ 1.0x -> 1600x900 PNG + 960x540 animated GIF) ----
         mon1 = dict(connector="DISPLAY1", primary=True, x=0, y=0, scale=1.0, physical_w=1920, physical_h=1080, logical_w=1920, logical_h=1080, taskbar_h=48, hdr_active=False)
-        b1 = _build_bundle(["demo_02_alps.jpg", "demo_01_kyoto.jpg", "demo_03_coast.jpg", "demo_04_forest.jpg"], mon1, "hud_and_gallery", cfg, work, "g1")
-        b2 = _build_bundle(["demo_06_canyon.jpg", "demo_05_sunset.jpg", "demo_08_lake.jpg"], mon1, "hud_and_gallery", cfg, work, "g2")
+        b_red = _build_bundle(["red_03_torii.jpg", "red_02_sunset.jpg", "red_01_autumn.jpg"], mon1, "hud_and_gallery", cfg, work, "red")
+        b_blue = _build_bundle(["blue_02_glacier.jpg", "blue_01_ocean.jpg", "blue_03_night.jpg"], mon1, "hud_and_gallery", cfg, work, "blue")
+        b_green = _build_bundle(["green_02_falls.jpg", "green_01_forest.jpg", "green_03_tea.jpg"], mon1, "hud_and_gallery", cfg, work, "green")
 
         hwnd1, _cb1 = _create_hidden_hwnd(1920, 1080)
         r1 = gs.D3D11LiquidRenderer(hwnd1, mon1, "hud_and_gallery", cfg, fonts_dir, override_size=(1920, 1080))
         r1.multi_monitor = True
         try:
-            r1.apply_preloaded_frame(gs.AsyncFrameLoader.load_bundle_bytes(b1), animate=False)
-            r1.set_selected_idx(0)
-            for i, sp in enumerate(r1.card_select_springs):
-                sp.snap(1.0 if i == 0 else 0.0)
-
             def sync_hud(bundle, sel_idx):
+                # Keep demo telemetry timestamps fresh so metrics never go stale mid-capture!
+                state["updated_at"] = time.time()
+                state["weather"]["fetched_at"] = time.time()
                 _hx, _hy, hw, hh = r1.hud_rect
-                rgba = r1.hud_worker.render_sync(hw, hh, settings=cfg, state=state, music=music, frame=bundle, photo_frame=bundle, selected_idx=sel_idx, video_muted=True)
+                rgba = r1.hud_worker.render_sync(
+                    hw, hh, settings=cfg, state=state, music=music,
+                    frame=bundle, photo_frame=bundle, selected_idx=sel_idx, video_muted=True,
+                )
                 r1.upload_hud_bytes(hw, hh, rgba)
 
-            sync_hud(b1, 0)
-
-            # Save crisp static primary preview (1600x900)
-            p_raw = work / "prim_full.png"
             rhx, rhy, rhw, rhh = r1.hud_rect
             hs = min(rhw / hc.DESIGN_W, rhh / hc.DESIGN_H)
-            r1.cursor_x = r1.cursor_tx = rhx + 120.0 * hs
-            r1.cursor_y = r1.cursor_ty = rhy + 895.0 * hs
-            r1.glass_hover_springs["btn_next"].snap(0.65)
-            r1.draw_frame(cfg, state, video_muted=True, capture_path=p_raw)
-            with Image.open(p_raw) as im:
-                im.resize((1600, 900), Image.Resampling.LANCZOS).save(DEMO_DIR / "preview_primary.png", "PNG", optimize=True)
-            print("[OK] Saved assets/demo/preview_primary.png")
+            btn_x = rhx + 121.0 * hs
+            btn_y = rhy + 907.0 * hs
+            fps = 14
+            fps_step = 1.0 / fps
+            frame_idx = 0
+            cap_tmp = work / "cur.png"
 
-            # Record smooth animated GIF sequence (960x540 @ 15fps -> ~5.5s loop, ~80 frames)
-            r1.glass_hover_springs["btn_next"].snap(0.0)
-            gif_frames: list[Image.Image] = []
-            gif_durations: list[int] = []
-            cap_tmp = work / "f.png"
-            fps_step = 1.0 / 15.0
-
-            def capture_step(dur_ms: int = 66):
-                # Advance springs deterministically by fps_step
+            def capture_frame(save_preview: Path | None = None):
+                nonlocal frame_idx
                 r1._last_step_t = time.monotonic() - fps_step
                 r1.draw_frame(cfg, state, video_muted=True, capture_path=cap_tmp)
                 with Image.open(cap_tmp) as im:
-                    gif_frames.append(im.resize((800, 450), Image.Resampling.LANCZOS).convert("RGB"))
-                    gif_durations.append(dur_ms)
+                    if save_preview is not None:
+                        im.resize((1600, 900), Image.Resampling.LANCZOS).save(save_preview, "PNG", optimize=True)
+                    im.resize((960, 540), Image.Resampling.LANCZOS).save(frames_dir / f"f_{frame_idx:04d}.png", "PNG")
+                frame_idx += 1
 
-            # Phase 1: Calm initial hold on Group 1 (10 frames)
-            c1_sl = b1["items"][1]["slot_phys"]
-            c1_cx = c1_sl["x"] + c1_sl["w"] * 0.5
-            c1_cy = c1_sl["y"] + c1_sl["h"] * 0.5
-            for i in range(10):
-                t = i / 9.0
-                r1.set_cursor_target(rhx + 240.0 * hs + (c1_cx - (rhx + 240.0 * hs)) * t, rhy + 420.0 * hs + (c1_cy - (rhy + 420.0 * hs)) * t)
-                if i >= 6:
-                    r1.set_hovered(1, None)
-                capture_step(70)
+            def animate_group_cycle(cur_b: dict, next_b: dict, preview_out: Path | None = None):
+                # 1. Hold briefly on card 0, sweep cursor & click card 1 to show focus glow + metadata update
+                c1_sl = cur_b["items"][1]["slot_phys"]
+                c1_cx = c1_sl["x"] + c1_sl["w"] * 0.5
+                c1_cy = c1_sl["y"] + c1_sl["h"] * 0.5
+                for i in range(6):
+                    t = i / 5.0
+                    r1.set_cursor_target(rhx + 240.0 * hs + (c1_cx - (rhx + 240.0 * hs)) * t, rhy + 420.0 * hs + (c1_cy - (rhy + 420.0 * hs)) * t)
+                    if i >= 4:
+                        r1.set_hovered(1, None)
+                    capture_frame(save_preview=preview_out if i == 2 else None)
 
-            # Phase 2: Click card #1 -> Apple spring selection glow + Photo Card metadata switch (16 frames)
-            r1.set_selected_idx(1)
-            sync_hud(b1, 1)
-            for i in range(16):
-                capture_step(65)
+                # Click card #1
+                r1.set_selected_idx(1)
+                sync_hud(cur_b, 1)
+                for i in range(10):
+                    capture_frame()
 
-            # Phase 3: Sweep cursor smoothly to "Next Photo" Liquid Glass button & hover glint (10 frames)
-            btn_x = rhx + 121.0 * hs
-            btn_y = rhy + 907.0 * hs
-            for i in range(10):
-                t = i / 9.0
-                r1.set_cursor_target(c1_cx + (btn_x - c1_cx) * t, c1_cy + (btn_y - c1_cy) * t)
-                if i >= 6:
-                    r1.set_hovered(-1, "btn_next")
-                capture_step(65)
+                # Sweep to Next Photo button & press
+                for i in range(5):
+                    t = i / 4.0
+                    r1.set_cursor_target(c1_cx + (btn_x - c1_cx) * t, c1_cy + (btn_y - c1_cy) * t)
+                    if i >= 3:
+                        r1.set_hovered(-1, "btn_next")
+                    capture_frame()
 
-            # Phase 4: Press "Next Photo" -> 1100ms linear-light spatial crossfade + staggered spring entrance into Group 2!
-            r1.trigger_press("btn_next")
-            capture_step(60)
-            r1.apply_preloaded_frame(gs.AsyncFrameLoader.load_bundle_bytes(b2), animate=True)
-            sync_hud(b2, 0)
-            t_trans_base = time.monotonic()
-            for i in range(24):
-                # Drive transition elapsed time smoothly across 0..1400ms
-                r1.transition_start = time.monotonic() - (i / 23.0) * 1.40
-                if i == 5:
-                    r1.set_hovered(-1, None)
-                capture_step(65)
-            r1.transition_start = None
-            r1._release_frame_gpu(r1.prev_frame)
-            r1.prev_frame = None
-            r1.has_prev_bg = False
+                r1.trigger_press("btn_next")
+                capture_frame()
 
-            # Phase 5: Hold on Group 2 + gentle cursor glint across HUD glass cards (14 frames)
-            for i in range(14):
-                t = i / 13.0
-                r1.set_cursor_target(rhx + (80.0 + 300.0 * t) * hs, rhy + (340.0 + 180.0 * math.sin(t * math.pi)) * hs)
-                capture_step(75)
+                # Smooth linear-light crossfade to next color mood!
+                r1.apply_preloaded_frame(gs.AsyncFrameLoader.load_bundle_bytes(next_b), animate=True)
+                sync_hud(next_b, 0)
+                for i in range(15):
+                    r1.transition_start = time.monotonic() - (i / 14.0) * 1.38
+                    if i == 3:
+                        r1.set_hovered(-1, None)
+                    capture_frame()
+                r1.transition_start = None
+                r1._release_frame_gpu(r1.prev_frame)
+                r1.prev_frame = None
+                r1.has_prev_bg = False
+                for _ in range(3):
+                    capture_frame()
 
-            # Hold last frame briefly before loop
-            gif_durations[-1] = 450
+            # Initialize on Group 1 (RED)
+            r1.apply_preloaded_frame(gs.AsyncFrameLoader.load_bundle_bytes(b_red), animate=False)
+            r1.set_selected_idx(0)
+            for i, sp in enumerate(r1.card_select_springs):
+                sp.snap(1.0 if i == 0 else 0.0)
+            sync_hud(b_red, 0)
 
-            # Quantize cleanly with 160-color adaptive palette for crisp gradients & GitHub-friendly < 6 MB size
-            pal_frames = [f.quantize(colors=160, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.FLOYDSTEINBERG) for f in gif_frames]
+            # Seamless 3-Mood Loop: RED -> BLUE -> GREEN -> RED
+            animate_group_cycle(b_red, b_blue, preview_out=DEMO_DIR / "preview_primary.png")
+            animate_group_cycle(b_blue, b_green)
+            animate_group_cycle(b_green, b_red)
+
+            # Encode with FFmpeg two-pass palettegen for cinema-grade, non-overexposed GIF!
+            ffmpeg = shutil.which("ffmpeg")
             gif_path = DEMO_DIR / "demo.gif"
-            pal_frames[0].save(
-                gif_path,
-                save_all=True,
-                append_images=pal_frames[1:],
-                duration=gif_durations,
-                loop=0,
-                optimize=True,
-            )
-            print(f"[OK] Saved assets/demo/demo.gif ({len(pal_frames)} frames, {gif_path.stat().st_size // 1024} KB)")
+            if ffmpeg:
+                pal_path = work / "palette.png"
+                subprocess.run(
+                    [ffmpeg, "-y", "-v", "error", "-framerate", str(fps), "-i", str(frames_dir / "f_%04d.png"),
+                     "-vf", "palettegen=max_colors=256:stats_mode=diff", str(pal_path)],
+                    check=True,
+                )
+                subprocess.run(
+                    [ffmpeg, "-y", "-v", "error", "-framerate", str(fps), "-i", str(frames_dir / "f_%04d.png"),
+                     "-i", str(pal_path),
+                     "-lavfi", "paletteuse=dither=sierra2_4a:diff_mode=rectangle", str(gif_path)],
+                    check=True,
+                )
+                print(f"[OK] Encoded FFmpeg palettegen demo.gif ({frame_idx} frames, {gif_path.stat().st_size // 1024} KB)")
+            else:
+                # Single-pass Pillow fallback
+                imgs = [Image.open(frames_dir / f"f_{i:04d}.png").convert("RGB").quantize(colors=256, method=Image.Quantize.MEDIANCUT) for i in range(frame_idx)]
+                imgs[0].save(gif_path, save_all=True, append_images=imgs[1:], duration=int(1000 / fps), loop=0, optimize=True)
+                print(f"[OK] Encoded Pillow demo.gif ({frame_idx} frames, {gif_path.stat().st_size // 1024} KB)")
         finally:
             r1.close()
             gs.u32.DestroyWindow(hwnd1)
 
-        # ---- 2. Secondary Monitor (1920x1080 gallery_only -> zero HUD, zero left whitespace) ----
+        # ---- 2. Secondary Monitor (1920x1080 gallery_only -> Blue/Green rich collage, zero whitespace) ----
         mon2 = dict(connector="DISPLAY2", primary=False, x=0, y=0, scale=1.0, physical_w=1920, physical_h=1080, logical_w=1920, logical_h=1080, taskbar_h=48, hdr_active=False)
-        b_sec = _build_bundle(["demo_03_coast.jpg", "demo_07_ocean.jpg", "demo_05_sunset.jpg", "demo_01_kyoto.jpg"], mon2, "gallery_only", cfg, work, "sec")
+        b_sec = _build_bundle(["blue_02_glacier.jpg", "green_02_falls.jpg", "red_02_sunset.jpg", "green_03_tea.jpg"], mon2, "gallery_only", cfg, work, "sec")
         hwnd2, _cb2 = _create_hidden_hwnd(1920, 1080)
         r2 = gs.D3D11LiquidRenderer(hwnd2, mon2, "gallery_only", cfg, fonts_dir, override_size=(1920, 1080))
         try:
@@ -295,40 +301,5 @@ def record_gpu_demos() -> None:
             gs.u32.DestroyWindow(hwnd2)
 
 
-def record_settings_preview() -> None:
-    """Capture clean dark Settings UI screenshot pointing at public assets/demo/photos."""
-    import settings_ui as su
-    import tkinter as tk
-
-    with tempfile.TemporaryDirectory(prefix="luminadesk_cfg_") as tmp:
-        fake_root = Path(tmp)
-        (fake_root / "config").mkdir(parents=True, exist_ok=True)
-        shutil.copy2(ROOT / "config" / "settings.example.json", fake_root / "config" / "settings.json")
-
-        orig_ml = tk.Tk.mainloop
-
-        def _cap(self):
-            def _do():
-                self.update_idletasks()
-                x = self.winfo_rootx()
-                y = self.winfo_rooty()
-                w = self.winfo_width()
-                h = self.winfo_height()
-                ImageGrab.grab(bbox=(max(0, x - 6), max(0, y - 36), x + w + 6, y + h + 6)).save(
-                    DEMO_DIR / "preview_settings.png", "PNG", optimize=True
-                )
-                print("[OK] Saved assets/demo/preview_settings.png")
-                self.destroy()
-            self.after(550, _do)
-            orig_ml(self)
-
-        tk.Tk.mainloop = _cap
-        try:
-            su.open_settings_window(fake_root)
-        finally:
-            tk.Tk.mainloop = orig_ml
-
-
 if __name__ == "__main__":
     record_gpu_demos()
-    record_settings_preview()
