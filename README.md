@@ -1,14 +1,16 @@
-# LuminaDesk
+<h1 align="center">LuminaDesk</h1>
 
 <p align="center">
-  <strong>讓相簿裡那些平凡又珍貴的瞬間，安靜地回到你的辦公桌上</strong><br>
+  讓相簿裡那些平凡又珍貴的瞬間，安靜地回到你的辦公桌上<br>
   像一顆顆發光的金色記憶球，在工作空檔突然提醒你：原來生活裡有這麼多值得回味的畫面
 </p>
 
-> **將你的 iCloud 高清原彩照片與影片，原生搬上 Windows / macOS / Linux 電腦桌面牆**
+<p align="center">
+  <strong>「將你的 iCloud 高清原彩照片與影片，原生搬上 Windows / macOS / Linux 電腦桌面牆」</strong>
+</p>
 
 <p align="center">
-  <img src="assets/demo/demo.gif" alt="LuminaDesk 動態環境色與 Liquid Glass 展示" width="900">
+  <img src="assets/demo/demo.gif" alt="LuminaDesk 動態環境色與 Liquid Glass 展示" width="840">
 </p>
 
 ## 💡 為什麼做 LuminaDesk？
@@ -40,21 +42,24 @@ LuminaDesk 就是為了解決這三件事而生：**不強迫你挑選「夠好�
 
 ## 🖼️ 實機畫面一覽
 
-### 雙螢幕並列展示（左：主螢幕儀表板＋照片牆 ／ 右：副螢幕純照片零留白）
-<table align="center">
-  <tr>
-    <td align="center" width="54%"><img src="assets/demo/preview_primary.png" alt="LuminaDesk 主螢幕（HUD＋照片牆）" width="100%"></td>
-    <td align="center" width="46%"><img src="assets/demo/preview_secondary.png" alt="LuminaDesk 副螢幕（純照片滿版牆）" width="100%"></td>
-  </tr>
-</table>
+### 雙螢幕並列展示
+
+<p align="center">
+  <img src="assets/demo/preview_primary.png" alt="LuminaDesk 主螢幕（HUD＋照片牆）" width="49%">
+  <img src="assets/demo/preview_secondary.png" alt="LuminaDesk 副螢幕（純照片滿版牆）" width="49%">
+</p>
+<p align="center">
+  <sub>左：主螢幕（儀表板＋照片牆） ｜ 右：副螢幕（純照片滿版牆）</sub>
+</p>
 
 ### 深色設定介面（免重啟即時套用）
-<table align="center">
-  <tr>
-    <td align="center" width="50%"><img src="assets/demo/preview_settings.png" alt="Windows 11 設定視窗" width="100%"><br><sub>Windows 11</sub></td>
-    <td align="center" width="50%"><img src="assets/demo/preview_settings_macos.png" alt="macOS 設定視窗" width="100%"><br><sub>macOS 設定視窗</sub></td>
-  </tr>
-</table>
+
+<p align="center">
+  <img src="assets/demo/preview_settings.png" alt="Windows 11 設定視窗" height="420">&nbsp;&nbsp;<img src="assets/demo/preview_settings_macos.png" alt="macOS 設定視窗" height="420">
+</p>
+<p align="center">
+  <sub>左：Windows 11 設定視窗 ｜ 右：macOS 設定視窗</sub>
+</p>
 
 ---
 
@@ -63,7 +68,8 @@ LuminaDesk 就是為了解決這三件事而生：**不強迫你挑選「夠好�
 本專案採用**人機分層文件設計**——你不需要自己記指令、處理環境或查路徑。  
 打開你慣用的 AI 助手（**Antigravity / Claude Code / Cursor / Codex**），直接貼上這句話即可：
 
-> **請幫我安裝並設定 `https://github.com/hank1224/LuminaDesk`，嚴格依照 repo 內的 [`AGENTS.md`](AGENTS.md) 判斷我的作業系統（Windows 11 或 macOS），完成環境建置、相片來源綁定與驗證後啟動。**
+> **請幫我安裝並設定 `https://github.com/hank1224/LuminaDesk`，**  
+> **嚴格依照 repo 內的 [`AGENTS.md`](AGENTS.md) 判斷我的作業系統（Windows 11 或 macOS），完成環境建置、相片來源綁定與驗證後啟動。**
 
 <details>
 <summary>🔧 想自己手動安裝？（展開查看 Windows 11 / macOS 快速指令）</summary>
@@ -97,9 +103,9 @@ LuminaDesk 採用 **「演算法與契約共核 ＋ 各平台原生 GPU 渲染�
 
 | 平台 | 狀態 | 使用體驗與取捨 | 技術與建置指南 |
 | :--- | :---: | :---: | :---: |
-| **Windows 11（24H2 / 26H2+）** | ✅ **已完成** | [docs/platform-windows.md](docs/platform-windows.md) | [platforms/windows/README.md](platforms/windows/README.md) |
-| **macOS 14+ / 26+（Apple Silicon）** | ✅ **已完成** | [docs/platform-macos.md](docs/platform-macos.md) | [platforms/macos/README.md](platforms/macos/README.md) |
-| **Linux（Wayland / X11）** | 🚧 **規劃中** | — | [platforms/linux/README.md](platforms/linux/README.md) |
+| **Windows 11**（24H2 / 26H2+） | ✅&nbsp;**已完成** | [查看說明](docs/platform-windows.md) | [建置指南](platforms/windows/README.md) |
+| **macOS 14+ / 26+**（Apple Silicon） | ✅&nbsp;**已完成** | [查看說明](docs/platform-macos.md) | [建置指南](platforms/macos/README.md) |
+| **Linux**（Wayland / X11） | 🚧&nbsp;**規劃中** | — | [路線圖](platforms/linux/README.md) |
 
 ---
 
@@ -120,6 +126,8 @@ LuminaDesk 採用 **「演算法與契約共核 ＋ 各平台原生 GPU 渲染�
   - Windows 全程使用 PSF 官方簽章 Python、微軟簽章 DLL 與 WHQL 簽章 PawnIO，通過 Smart App Control，絕不使用會衝突反作弊的 `WinRing0`。
   - macOS 全程免 `sudo`、免裝背景常駐 daemon 或第三方監控套件。
 - **金鑰與個人設定隔離**：`config/settings.json` 與 `config/api_keys.json` 皆預設排除於版本控制之外。
+
+---
 
 ## 📄 授權條款
 
