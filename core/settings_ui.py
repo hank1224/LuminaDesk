@@ -357,7 +357,7 @@ def open_settings_window(root_dir: Path = ROOT, auto_close_ms: int = 0) -> None:
     r_timing = ttk.Frame(c_gal, style="Card.TFrame")
     r_timing.pack(fill="x", pady=3)
     ttk.Label(r_timing, text="Rotate Interval (s)", style="Card.TLabel", width=17).pack(side="left", padx=(0, 6))
-    interval_var = tk.StringVar(value=str(int(pf_cfg.get("interval_seconds", 300))))
+    interval_var = tk.StringVar(value=str(int(pf_cfg.get("interval_seconds", 600))))
     ttk.Entry(r_timing, textvariable=interval_var, width=8).pack(side="left", padx=(0, 18))
     ttk.Label(r_timing, text="Crossfade (ms)", style="Card.TLabel").pack(side="left", padx=(0, 8))
     fade_var = tk.StringVar(value=str(int(pf_cfg.get("crossfade_ms", 1400))))

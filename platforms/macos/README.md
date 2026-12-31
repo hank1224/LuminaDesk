@@ -1,18 +1,27 @@
-# LuminaDesk — macOS 平台藍圖（規劃中）
+# LuminaDesk — macOS 原生版（v5 · 對標 iOS 原生照片 App）
 
-本目錄預留給 **macOS 15+ (Apple Silicon)** 原生渲染殼（`Swift 6` + `AppKit` + `Metal`），將直接共用 LuminaDesk 演算法核心與 `state.json` / `frame_<monitor>.json` 契約。
+本目錄為 **macOS 14+（Apple Silicon）** 全原生渲染殼實作，**無須安裝完整 Xcode**（僅需 Command Line Tools），以 Apple 原生框架打造與 **iOS / macOS「照片 App」** 一致的色彩與硬體播放體驗。本平台的技術取捨、限制與優缺點比較請見 **[docs/platform-macos.md](../../docs/platform-macos.md)**。
 
-## 規劃技術棧
-
-| 模組 | 規劃方案 |
+| 模組 | 實作方案（主力預設） |
 | :--- | :--- |
-| **桌面層掛載** | `NSWindow`（`level = CGWindowLevelForKey(.desktopWindow) + 1`、`collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]`），依 `NSScreen` 列表為每顆螢幕建立獨立視窗。 |
-| **原生 HDR 相片** | `CoreImage`（`CIImage(contentsOf:options:[.expandToHDR: true])`）直接解碼 Apple HEIC Gain Map ＋ `CAMetalLayer`（`rgba16Float`, `extendedLinearDisplayP3`, `wantsExtendedDynamicRangeContent = true`）。 |
-| **Apple Liquid Glass Shader** | 將 `assets/shaders/luminadesk.hlsl` 一對一移植為 Metal Shader（Dual-Kawase + Snell 邊緣折射 + WCAG AA 對比保護 + 120Hz ProMotion 彈簧動效）。 |
-| **動態影片播放** | `AVFoundation`（`AVPlayer` + `AVPlayerLayer` VideoToolbox 硬體解碼 HEVC / Dolby Vision，支援原生圓角與覆蓋自動暫停）。 |
-| **相片來源** | 原生 `PhotoKit`（`PHPhotoLibrary` 直讀 iCloud Photos）＋ 本機資料夾雙支援。 |
-| **系統監控與溫度** | `host_processor_info` / `vm_statistics64` / `getifaddrs` ＋ `IOReport`（Apple Silicon 免 `sudo` 讀取 GPU 與晶片溫度）。 |
-| **音樂 Now Playing** | `ScriptingBridge` / AppleScript（Apple Music、Spotify）。 |
-| **開機自啟動** | `SMAppService.mainApp` 原生 Login Item。 |
+| **原生 HDR / SDR 照片** | **`NSImageView`**（`preferredImageDynamicRange = .high`）＋ **`ImageIO kCGImageSourceDecodeToHDR`**。HDR HEIC Gain Map 直接原生綻放高光；SDR 照片原樣對應系統 `1.0` SDR 參考白，**免手動轉碼、免翻轉**。 |
+| **原生 HDR / 60fps 影片** | **`AVPlayerLayer` + `AVQueuePlayer` + `AVPlayerLooper`**。與 Apple Photos / QuickTime 同一條 VideoToolbox 硬體解碼與 WindowServer 平面（Dolby Vision / HLG / PQ / SDR、旋轉方向、無縫循環），**零掉幀、極低 CPU**。 |
+| **桌面互動層** | 底層視覺（`.desktopWindow + 1`、`ignoresMouseEvents = true`）＋ 高於 Finder 桌面圖示（`-2147483602`）的迷你非啟用 `.nonactivatingPanel`，點擊按鈕／卡片**不觸發 macOS「跳到桌面」**，空白桌布與圖示拖曳 100% 保留原生行為。 |
+| **透明液態玻璃** | **macOS 26/27 原生 `NSGlassEffectView`**（支援原生 `.clear` / `.regular` 切換 ＋ `effectIsInteractive = true` 全 8 張互動玻璃卡）；Settings 亦可切換 Custom Metal Shader。 |
+| **系統遙測** | **零依賴、免 `sudo`** 原生 Darwin API（`IOHIDEventSystemClient` 真實晶片溫度、`AppleSmartBattery` 電量與即時瓦數、記憶體壓力與 Swap），上方四卡為 **`CPU` / `MEMORY` / `GPU` / `POWER`**（桌機自動切 `SYSTEM`）。 |
+| **相片來源（iCloud）** | 原生 **PhotoKit**（< 1s 秒開索引、預設 `prefer_local_cloud_assets = false` 依需要下載原檔以呈現完整 HDR 高光，可於 Settings 開啟保護 SSD／流量；影片採本機無縫循環／雲端串流單播進海報＋`Replay Video`，預設跳過 > **10 分鐘**長影片）。 |
+| **Mac mini / SDR 相容** | Settings 內選配 **`External non-HDR display fix`**（預設關閉）。 |
 
-歡迎有興趣共同開發 macOS 原生殼的貢獻者參考 [docs/architecture.md](../../docs/architecture.md) 中的資料契約！
+## 建置、驗證與啟動
+
+```bash
+# 1. 執行單元測試、打包 LuminaDesk.app 並執行 Metal 驗證
+bash platforms/macos/scripts/verify_macos.sh
+
+# 2. 啟動（首次開啟會詢問「照片」權限）
+open platforms/macos/build/LuminaDesk.app
+
+# （免授權示範模式 / 測試指定影片）
+platforms/macos/build/LuminaDesk.app/Contents/MacOS/LuminaDesk --demo
+platforms/macos/build/LuminaDesk.app/Contents/MacOS/LuminaDesk --demo --test-video /path/to/clip.mov
+```

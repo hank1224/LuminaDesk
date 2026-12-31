@@ -71,7 +71,7 @@
   "photo_frame": {
     "enabled": true,
     "source_dir": "assets/demo/photos",
-    "interval_seconds": 300,
+    "interval_seconds": 600,
     "include_videos": true,
     "video_probability": 0.22,
     "boomerang_enabled": true,

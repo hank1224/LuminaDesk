@@ -2155,7 +2155,7 @@ def run_daemon(
         if lib.source_dir != src or (not lib.photos and not lib.videos):
             lib.scan(src)
 
-        interval = max(15.0, float(pf_cfg.get("interval_seconds", 300)))
+        interval = max(15.0, float(pf_cfg.get("interval_seconds", 600)))
         now = time.monotonic()
         dt_sec = max(0.0, now - prev_tick)
         prev_tick = now

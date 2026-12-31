@@ -92,11 +92,11 @@ powershell -ExecutionPolicy Bypass -File .\scripts\start_luminadesk.ps1
 
 LuminaDesk 以「共用照片牆與色彩核心 ＋ 各平台原生 GPU 渲染殼」設計，讓不同系統都能享受同等流暢的低耗電原生體驗：
 
-| 平台 | 目前進度 | 技術文件 |
-| :--- | :---: | :--- |
-| **Windows 11（24H2 / 26H2+）** | ✅ **已完成並實機驗證** | [platforms/windows/README.md](platforms/windows/README.md) |
-| **macOS 15+（Apple Silicon）** | 🚧 **規劃開發中（Metal EDR + PhotoKit）** | [platforms/macos/README.md](platforms/macos/README.md) |
-| **Linux（Wayland / X11）** | 🚧 **規劃開發中（Layer-Shell + OpenGL/Vulkan）** | [platforms/linux/README.md](platforms/linux/README.md) |
+| 平台 | 目前進度 | 平台特性與取捨 | 技術文件 |
+| :--- | :---: | :---: | :--- |
+| **Windows 11（24H2 / 26H2+）** | ✅ **已完成並實機驗證** | `docs/platform-windows.md`（規劃彙整） | [platforms/windows/README.md](platforms/windows/README.md) |
+| **macOS 14+ / 26+（Apple Silicon）** | 🚧 **開發與實機驗證中（Metal EDR + PhotoKit）** | [docs/platform-macos.md](docs/platform-macos.md) | [platforms/macos/README.md](platforms/macos/README.md) |
+| **Linux（Wayland / X11）** | 🚧 **規劃開發中（Layer-Shell + OpenGL/Vulkan）** | `docs/platform-linux.md`（規劃彙整） | [platforms/linux/README.md](platforms/linux/README.md) |
 
 ---
 
