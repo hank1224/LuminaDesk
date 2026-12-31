@@ -68,8 +68,8 @@ LuminaDesk 就是為了解決這三件事而生：**不強迫你挑選「夠好�
 本專案採用**人機分層文件設計**——你不需要自己記指令、處理環境或查路徑。  
 打開你慣用的 AI 助手（**Antigravity / Claude Code / Cursor / Codex**），直接貼上這句話即可：
 
-> **請幫我安裝並設定 `https://github.com/hank1224/LuminaDesk`，**  
-> **嚴格依照 repo 內的 [`AGENTS.md`](AGENTS.md) 判斷我的作業系統（Windows 11 或 macOS），完成環境建置、相片來源綁定與驗證後啟動。**
+> **請幫我安裝並設定 `https://github.com/hank1224/LuminaDesk`，依照 [`AGENTS.md`](AGENTS.md)**  
+> **判斷我的作業系統（Windows 11 或 macOS），完成環境建置、相片來源綁定與驗證後啟動。**
 
 <details>
 <summary>🔧 想自己手動安裝？（展開查看 Windows 11 / macOS 快速指令）</summary>
