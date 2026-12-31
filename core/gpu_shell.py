@@ -48,7 +48,12 @@ from hud_canvas import (  # noqa: E402
 import photoframe_win as pf  # noqa: E402
 from smtc_win import SmtcMonitor  # noqa: E402
 from taskbar_style import apply_taskbar_style  # noqa: E402
-from video_win import AsyncVideoPlayer  # noqa: E402
+from video_win import (  # noqa: E402
+    AsyncVideoAudioPlayer,
+    AsyncVideoPlayer,
+    D3D11ZeroCopyVideoPlayer,
+    compute_video_cover_uv_bounds,
+)
 
 LOG = logging.getLogger("luminadesk.gpu")
 SHADER_PATH = ROOT / "assets" / "shaders" / "luminadesk.hlsl"
@@ -80,6 +85,7 @@ IID_IDXGISwapChain3 = GUID.from_str("94d99bdb-f1f8-4ab0-b236-7da0170edab1")
 IID_IDXGIOutput6 = GUID.from_str("068346e8-aaec-4b84-add7-137f513f77a1")
 IID_IDXGIFactory6 = GUID.from_str("c1b6694f-ff09-44a9-b03c-77900a0a1d17")
 IID_ID3D11Texture2D = GUID.from_str("6f15aaf2-d208-4e89-9ab4-489535d34f9c")
+IID_ID3D10Multithread = GUID.from_str("9B7E4E00-342C-4106-A19F-4F2704F689F0")
 IID_IDCompositionDevice = GUID.from_str("C37EA93A-E7AA-450D-B16F-9746CB0407F3")
 
 
@@ -137,6 +143,7 @@ D3D_FEATURE_LEVEL_11_0 = 0xB000
 D3D_FEATURE_LEVEL_11_1 = 0xB100
 D3D11_SDK_VERSION = 7
 D3D11_CREATE_DEVICE_BGRA_SUPPORT = 0x20
+D3D11_CREATE_DEVICE_VIDEO_SUPPORT = 0x800
 D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP = 5
 
 D3D11_USAGE_DEFAULT = 0
@@ -532,6 +539,8 @@ u32.AppendMenuW.argtypes = [wintypes.HMENU, wintypes.UINT, ctypes.c_size_t, wint
 u32.TrackPopupMenu.argtypes = [wintypes.HMENU, wintypes.UINT, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.HWND, ctypes.c_void_p]
 u32.DestroyMenu.argtypes = [wintypes.HMENU]
 u32.SetForegroundWindow.argtypes = [wintypes.HWND]
+u32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+u32.PostMessageW.restype = wintypes.BOOL
 k32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
 k32.GetModuleHandleW.restype = wintypes.HMODULE
 
@@ -873,7 +882,7 @@ class D3D11LiquidRenderer:
         self.hdr_active = use_hdr
         self.sdr_white_scale = float(self.hdr_info["sdr_white_scale"]) if use_hdr else 1.0
 
-        # 2. D3D11 Hardware Device
+        # 2. D3D11 Hardware Device (enable VIDEO_SUPPORT + Multithread for Tier 1 Zero-Copy MF decode!)
         fls = (ctypes.c_uint * 2)(D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0)
         self.device = ctypes.c_void_p()
         self.ctx = ctypes.c_void_p()
@@ -883,13 +892,40 @@ class D3D11LiquidRenderer:
             ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p),
         ]
         self.d3d11.D3D11CreateDevice.restype = ctypes.c_long
-        check_hr(
-            self.d3d11.D3D11CreateDevice(
-                None, D3D_DRIVER_TYPE_HARDWARE, None, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                fls, 2, D3D11_SDK_VERSION, ctypes.byref(self.device), None, ctypes.byref(self.ctx),
-            ),
-            "D3D11CreateDevice",
+        hr_dev = self.d3d11.D3D11CreateDevice(
+            None, D3D_DRIVER_TYPE_HARDWARE, None,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+            fls, 2, D3D11_SDK_VERSION, ctypes.byref(self.device), None, ctypes.byref(self.ctx),
         )
+        if hr_dev < 0:
+            check_hr(
+                self.d3d11.D3D11CreateDevice(
+                    None, D3D_DRIVER_TYPE_HARDWARE, None, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    fls, 2, D3D11_SDK_VERSION, ctypes.byref(self.device), None, ctypes.byref(self.ctx),
+                ),
+                "D3D11CreateDevice",
+            )
+        # Enable D3D11 multithread protection and bind IMFDXGIDeviceManager for zero-copy GPU video
+        self.dxgi_mgr: ctypes.c_void_p | None = None
+        mt_iface = com_qi(self.device, IID_ID3D10Multithread)
+        if mt_iface:
+            try:
+                com_call(mt_iface, 5, wintypes.BOOL, [wintypes.BOOL], True)
+            finally:
+                com_release(mt_iface)
+        try:
+            mfplat = ctypes.WinDLL("mfplat")
+            mfplat.MFCreateDXGIDeviceManager.argtypes = [ctypes.POINTER(wintypes.UINT), ctypes.POINTER(ctypes.c_void_p)]
+            mfplat.MFCreateDXGIDeviceManager.restype = ctypes.c_long
+            reset_tok = wintypes.UINT(0)
+            mgr = ctypes.c_void_p()
+            if mfplat.MFCreateDXGIDeviceManager(ctypes.byref(reset_tok), ctypes.byref(mgr)) == 0 and mgr.value:
+                if com_call(mgr, 7, ctypes.c_long, [ctypes.c_void_p, wintypes.UINT], self.device, reset_tok) == 0:
+                    self.dxgi_mgr = mgr
+                else:
+                    com_release(mgr)
+        except Exception:
+            self.dxgi_mgr = None
         self.dxgi_dev = com_qi(self.device, IID_IDXGIDevice)
         assert self.dxgi_dev is not None
 
@@ -948,6 +984,7 @@ class D3D11LiquidRenderer:
         self.ps_bgcomp = self._compile_ps(hlsl_bytes, b"PSBackdropComposite")
         self.vs_card = self._compile_vs(hlsl_bytes, b"VSCard")
         self.ps_card = self._compile_ps(hlsl_bytes, b"PSCard")
+        self.ps_vidcard = self._compile_ps(hlsl_bytes, b"PSVideoCard")
         self.vs_glass = self._compile_vs(hlsl_bytes, b"VSGlass")
         self.ps_glass = self._compile_ps(hlsl_bytes, b"PSGlass")
         self.vs_hud = self._compile_vs(hlsl_bytes, b"VSHud")
@@ -957,6 +994,7 @@ class D3D11LiquidRenderer:
         self.cb_blur = self._create_cb(16)
         self.cb_comp = self._create_cb(16)
         self.cb_card = self._create_cb(6 * 16)
+        self.cb_vid = self._create_cb(3 * 16)
         self.cb_glass = self._create_cb(6 * 16)
         self.cb_hud = self._create_cb(2 * 16)
 
@@ -1006,17 +1044,22 @@ class D3D11LiquidRenderer:
         if self.has_hud and hud_r[2] >= 64 and hud_r[3] >= 64:
             self._ensure_hud_tex(hud_r[2], hud_r[3])
 
-        # Animation & Springs
+        # Animation & Springs (supports 1-6 collage cards + visible-time transition accumulator)
         self.cur_frame: dict | None = None
         self.prev_frame: dict | None = None
-        self.transition_start: float | None = None
+        self.transition_active: bool = False
+        self.transition_elapsed_ms: float = 0.0
         self.transition_ms: int = int(settings.get("photo_frame", {}).get("crossfade_ms", 1400))
         self.selected_idx: int = 0
+        self.hud_has_audible_media: bool = False
+        self.video_card_idx: int = -1
+        self.video_loop_dim: float = 1.0
+        self.video_gpu_binding: dict | None = None
         self.hovered_card_idx: int = -1
         self.hovered_glass_key: str | None = None
 
-        self.card_select_springs = [Spring(1.0 if (i == 0 and self.has_hud) else 0.0, 290.0, 26.0) for i in range(5)]
-        self.card_hover_springs = [Spring(0.0, 320.0, 28.0) for i in range(5)]
+        self.card_select_springs = [Spring(1.0 if (i == 0 and self.has_hud) else 0.0, 290.0, 26.0) for i in range(6)]
+        self.card_hover_springs = [Spring(0.0, 320.0, 28.0) for i in range(6)]
         self.glass_hover_springs = {k: Spring(0.0, 340.0, 28.0) for k in HUD_GLASS_CARDS}
         self.glass_press_springs = {k: Spring(0.0, 480.0, 30.0) for k in HUD_GLASS_CARDS}
         self.cursor_x = float(self.width * 0.5)
@@ -1209,9 +1252,13 @@ class D3D11LiquidRenderer:
         self.cursor_tx = px
         self.cursor_ty = py
 
+    def reset_clock(self) -> None:
+        """Reset frame delta clock on uncover so animations never jump after being occluded."""
+        self._last_step_t = time.monotonic()
+
     def is_animating(self) -> bool:
-        if self.transition_start is not None:
-            if (time.monotonic() - self.transition_start) * 1000.0 < (self.transition_ms + 260):
+        if self.transition_active:
+            if self.transition_elapsed_ms < (self.transition_ms + 320.0):
                 return True
         if any(sp.is_active() for sp in self.card_select_springs):
             return True
@@ -1226,10 +1273,12 @@ class D3D11LiquidRenderer:
             return True
         return False
 
-    def step_springs(self) -> None:
+    def step_springs(self) -> float:
         now = time.monotonic()
         dt = min(0.05, max(0.001, now - self._last_step_t))
         self._last_step_t = now
+        if self.transition_active:
+            self.transition_elapsed_ms += dt * 1000.0
         for sp in self.card_select_springs:
             sp.step(dt)
         for sp in self.card_hover_springs:
@@ -1246,6 +1295,7 @@ class D3D11LiquidRenderer:
             self.cursor_x = self.cursor_tx
         if abs(self.cursor_y - self.cursor_ty) <= 0.6:
             self.cursor_y = self.cursor_ty
+        return dt
 
     def apply_preloaded_frame(self, preloaded: dict, animate: bool = True) -> None:
         bundle = preloaded["bundle"]
@@ -1292,9 +1342,12 @@ class D3D11LiquidRenderer:
             sp.snap(0.0)
 
         if animate and self.prev_frame is not None:
-            self.transition_start = time.monotonic()
+            self.transition_active = True
+            self.transition_elapsed_ms = 0.0
+            self._last_step_t = time.monotonic()
         else:
-            self.transition_start = None
+            self.transition_active = False
+            self.transition_elapsed_ms = 0.0
             self._release_frame_gpu(self.prev_frame)
             self.prev_frame = None
             self.has_prev_bg = False
@@ -1310,20 +1363,23 @@ class D3D11LiquidRenderer:
             self.hud_tex, 0, None, raw, w * 4, 0,
         )
 
-    def update_video_card_rgba(self, rgba: bytes) -> bool:
-        """Upload a live video frame straight into card 0's D3D11 texture (zero GPU realloc)."""
-        if not self.cur_frame or not self.cur_frame.get("gpu_cards"):
+    def update_video_card_rgba(self, rgba: bytes, card_idx: int = 0) -> bool:
+        """Upload a live video frame straight into any collage card's D3D11 texture (zero GPU realloc)."""
+        if not self.cur_frame:
             return False
-        c0 = self.cur_frame["gpu_cards"][0]
-        sl = c0["slot_phys"]
+        cards = self.cur_frame.get("gpu_cards") or []
+        if card_idx < 0 or card_idx >= len(cards):
+            return False
+        card = cards[card_idx]
+        sl = card["slot_phys"]
         w, h = int(sl["w"]), int(sl["h"])
-        if len(rgba) != w * h * 4 or not c0.get("base_tex"):
+        if len(rgba) != w * h * 4 or not card.get("base_tex"):
             return False
         raw = ctypes.create_string_buffer(rgba, len(rgba))
         com_call(
             self.ctx, 48, None,
             [ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint],
-            c0["base_tex"], 0, None, raw, w * 4, 0,
+            card["base_tex"], 0, None, raw, w * 4, 0,
         )
         return True
 
@@ -1336,11 +1392,12 @@ class D3D11LiquidRenderer:
     ) -> bool:
         self.step_springs()
 
-        if self.transition_start is not None:
-            elapsed_ms = (time.monotonic() - self.transition_start) * 1000.0
-            total_ms = self.transition_ms + 260.0
+        if self.transition_active:
+            elapsed_ms = self.transition_elapsed_ms
+            total_ms = self.transition_ms + 320.0
             if elapsed_ms >= total_ms:
-                self.transition_start = None
+                self.transition_active = False
+                self.transition_elapsed_ms = 0.0
                 self._release_frame_gpu(self.prev_frame)
                 self.prev_frame = None
                 self.has_prev_bg = False
@@ -1435,9 +1492,9 @@ class D3D11LiquidRenderer:
         for idx in order:
             c = cards[idx]
             sl = c["slot_phys"]
-            if self.transition_start is not None:
+            if self.transition_active:
                 if is_current:
-                    stagger = idx * 65.0
+                    stagger = idx * 55.0
                     local_t = max(0.0, min(1.0, (elapsed_ms - stagger) / dur))
                     e = _ease_out_quint(local_t)
                     alpha = e
@@ -1457,8 +1514,9 @@ class D3D11LiquidRenderer:
             if alpha <= 0.002:
                 continue
 
-            sel_t = (self.card_select_springs[idx].value if (is_current and show_focus and has_selection and idx < 5) else 0.0)
-            hov_t = (self.card_hover_springs[idx].value if (is_current and idx < 5) else 0.0)
+            max_sp = len(self.card_select_springs)
+            sel_t = (self.card_select_springs[idx].value if (is_current and show_focus and has_selection and idx < max_sp) else 0.0)
+            hov_t = (self.card_hover_springs[idx].value if (is_current and idx < max_sp) else 0.0)
             spring_scale = 1.0 + 0.020 * sel_t + 0.011 * hov_t * (1.0 - 0.4 * sel_t)
             total_scale = trans_scale * spring_scale
             cx = float(sl["x"]) + float(sl["w"]) * 0.5
@@ -1470,6 +1528,8 @@ class D3D11LiquidRenderer:
 
             # Only dim unselected siblings when an item is actively selected (e.g. HUD mode)
             dim_factor = (0.91 + 0.09 * max(sel_t, hov_t)) if (is_current and multi and has_selection) else 1.0
+            if is_current and idx == self.video_card_idx and self.video_loop_dim < 0.999:
+                dim_factor *= max(0.15, min(1.0, self.video_loop_dim))
 
             cb_bytes = struct.pack(
                 "<24f",
@@ -1484,10 +1544,35 @@ class D3D11LiquidRenderer:
                 float(self.cursor_x), float(self.cursor_y), float(dim_factor), self.sdr_white_scale,
             )
             self._update_buf(self.cb_card, cb_bytes)
-            gm_ptr = c["gain_srv"].value if c["gain_srv"] else self.dummy_gain_srv.value
-            srvs = (ctypes.c_void_p * 2)(c["base_srv"].value, gm_ptr)
-            com_call(self.ctx, 8, None, [ctypes.c_uint, ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p)], 0, 2, srvs)
-            com_call(self.ctx, 13, None, [ctypes.c_uint, ctypes.c_uint], 4, 0)
+            vb = self.video_gpu_binding if (is_current and idx == self.video_card_idx) else None
+            if vb is not None and vb.get("y_srv") and vb.get("uv_srv") and vb["y_srv"].value and vb["uv_srv"].value:
+                u0, v0, u1, v1 = compute_video_cover_uv_bounds(
+                    vb["active_w"], vb["active_h"], vb["rotation"], int(sl["w"]), int(sl["h"])
+                )
+                vid_bytes = struct.pack(
+                    "<12f",
+                    float(u0), float(v0), float(u1), float(v1),
+                    float((int(vb["rotation"]) // 90) % 4),
+                    float(vb["transfer_mode"]),
+                    1.0 if vb["is_full_range"] else 0.0,
+                    1.0 if vb["is_p010"] else 0.0,
+                    float(vb["tex_w"]), float(vb["tex_h"]),
+                    float(vb["active_w"]), float(vb["active_h"]),
+                )
+                self._update_buf(self.cb_vid, vid_bytes)
+                com_call(self.ctx, 9, None, [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint], self.ps_vidcard, None, 0)
+                cb_v = (ctypes.c_void_p * 1)(self.cb_vid.value)
+                com_call(self.ctx, 16, None, [ctypes.c_uint, ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p)], 1, 1, cb_v)
+                srvs = (ctypes.c_void_p * 2)(vb["y_srv"].value, vb["uv_srv"].value)
+                com_call(self.ctx, 8, None, [ctypes.c_uint, ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p)], 0, 2, srvs)
+                com_call(self.ctx, 13, None, [ctypes.c_uint, ctypes.c_uint], 4, 0)
+                # Restore PSCard for remaining photo cards
+                com_call(self.ctx, 9, None, [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint], self.ps_card, None, 0)
+            else:
+                gm_ptr = c["gain_srv"].value if c["gain_srv"] else self.dummy_gain_srv.value
+                srvs = (ctypes.c_void_p * 2)(c["base_srv"].value, gm_ptr)
+                com_call(self.ctx, 8, None, [ctypes.c_uint, ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p)], 0, 2, srvs)
+                com_call(self.ctx, 13, None, [ctypes.c_uint, ctypes.c_uint], 4, 0)
 
     def _draw_liquid_glass_panels(self, blend: float, settings: dict, state: dict | None, video_muted: bool) -> None:
         hx, hy, hw, hh = self.hud_rect
@@ -1496,7 +1581,7 @@ class D3D11LiquidRenderer:
         theme = {**(settings.get("theme") or {}), **((b.get("theme") if b else None) or {})}
         dark_mode = str(theme.get("mode", "dark")).lower() != "light"
         alerts = (state or {}).get("alerts") or {}
-        is_video = bool(b and b.get("video") and not b["video"].get("is_still"))
+        has_audio = bool(self.hud_has_audible_media)
         g_style = _glass_style_id(settings)
 
         accent_hex = theme.get("accent", "FF83AB")
@@ -1524,7 +1609,7 @@ class D3D11LiquidRenderer:
             "network": (text_hex, 0.05, 1.0),
             "photo_info": (accent_hex, 0.12, 1.0),
             "btn_next": (text_hex, 0.08, 1.0),
-            "btn_audio": (accent_hex if (is_video and not video_muted) else text_hex, 0.22 if (is_video and not video_muted) else 0.06, 1.0 if is_video else 0.45),
+            "btn_audio": (accent_hex if (has_audio and not video_muted) else text_hex, 0.22 if (has_audio and not video_muted) else 0.06, 1.0 if has_audio else 0.45),
         }
 
         com_call(self.ctx, 11, None, [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint], self.vs_glass, None, 0)
@@ -1624,11 +1709,11 @@ class D3D11LiquidRenderer:
         for p in (
             self.hud_srv, self.hud_tex, self.dummy_gain_srv, self.dummy_gain_tex,
             self.blend_premul, self.sampler,
-            self.cb_hud, self.cb_glass, self.cb_card, self.cb_comp, self.cb_blur, self.cb_bake,
-            self.ps_hud, self.vs_hud, self.ps_glass, self.vs_glass, self.ps_card, self.vs_card,
+            self.cb_hud, self.cb_glass, self.cb_vid, self.cb_card, self.cb_comp, self.cb_blur, self.cb_bake,
+            self.ps_hud, self.vs_hud, self.ps_glass, self.vs_glass, self.ps_vidcard, self.ps_card, self.vs_card,
             self.ps_bgcomp, self.ps_kup, self.ps_kdown, self.ps_bake, self.vs_full,
             self.rtv, self.dcomp_visual, self.dcomp_target, self.dcomp_dev,
-            self.swapchain, self.dxgi_dev, self.ctx, self.device, self.factory,
+            self.swapchain, self.dxgi_mgr, self.dxgi_dev, self.ctx, self.device, self.factory,
         ):
             com_release(p)
 
@@ -1658,7 +1743,9 @@ class MonitorSurface:
         self.inspect = inspect
         self.covered = False
         self.needs_present = True
+        self.deferred_frame: dict | None = None
         self.video_player: AsyncVideoPlayer | None = None
+        self.video_card_idx: int = -1
         self._active_video_id: str = ""
 
         WS_OVERLAPPEDWINDOW = 0x00CF0000
@@ -1732,18 +1819,25 @@ class MonitorSurface:
         music: dict,
         photo_frame: dict | None = None,
         photo_selected_idx: int | None = None,
+        photo_display_hdr: bool | None = None,
+        video_muted: bool = True,
+        has_audible_media: bool = False,
     ) -> None:
         if not self.renderer.has_hud or not self.renderer.hud_worker:
             return
         _hx, _hy, hw, hh = self.renderer.hud_rect
         own_bundle = self.renderer.cur_frame["bundle"] if self.renderer.cur_frame else None
         sel_idx = self.renderer.selected_idx if photo_selected_idx is None else photo_selected_idx
+        disp_hdr = self.renderer.hdr_active if photo_display_hdr is None else bool(photo_display_hdr)
+        self.renderer.hud_has_audible_media = bool(has_audible_media)
         rgba = self.renderer.hud_worker.render_sync(
             hw, hh,
             settings=settings, state=state, music=music,
             frame=own_bundle,
             photo_frame=photo_frame if photo_frame is not None else own_bundle,
-            selected_idx=sel_idx, video_muted=True,
+            selected_idx=sel_idx, video_muted=video_muted,
+            photo_display_hdr=disp_hdr,
+            has_audible_media=has_audible_media,
         )
         self.renderer.upload_hud_bytes(hw, hh, rgba)
 
@@ -1754,18 +1848,25 @@ class MonitorSurface:
         music: dict,
         photo_frame: dict | None = None,
         photo_selected_idx: int | None = None,
+        photo_display_hdr: bool | None = None,
+        video_muted: bool = True,
+        has_audible_media: bool = False,
     ) -> None:
         if not self.renderer.has_hud or not self.renderer.hud_worker:
             return
         _hx, _hy, hw, hh = self.renderer.hud_rect
         own_bundle = self.renderer.cur_frame["bundle"] if self.renderer.cur_frame else None
         sel_idx = self.renderer.selected_idx if photo_selected_idx is None else photo_selected_idx
+        disp_hdr = self.renderer.hdr_active if photo_display_hdr is None else bool(photo_display_hdr)
+        self.renderer.hud_has_audible_media = bool(has_audible_media)
         self.renderer.hud_worker.request(
             hw, hh,
             settings=settings, state=state, music=music,
             frame=own_bundle,
             photo_frame=photo_frame if photo_frame is not None else own_bundle,
-            selected_idx=sel_idx, video_muted=True,
+            selected_idx=sel_idx, video_muted=video_muted,
+            photo_display_hdr=disp_hdr,
+            has_audible_media=has_audible_media,
         )
 
     def reattach(self) -> None:
@@ -1777,9 +1878,13 @@ class MonitorSurface:
             self.needs_present = True
 
     def stop_video_player(self) -> None:
+        self.renderer.video_gpu_binding = None
         if self.video_player is not None:
             self.video_player.stop()
             self.video_player = None
+            self.video_card_idx = -1
+            self.renderer.video_card_idx = -1
+            self.renderer.video_loop_dim = 1.0
             self._active_video_id = ""
 
     def sync_video_player(self) -> None:
@@ -1787,21 +1892,70 @@ class MonitorSurface:
             return
         cf = self.renderer.cur_frame
         b = cf["bundle"] if cf else None
-        vid = b.get("video") if b else None
-        if not vid or vid.get("is_still") or not vid.get("path"):
+        if not b:
             self.stop_video_player()
             return
-        bid = str(b.get("bundle_id") or vid.get("path"))
+        items = b.get("items") or []
+        v_idx = -1
+        v_path = ""
+        v_transfer = ""
+        v_boomerang = False
+        v_duration = 0.0
+        for idx, it in enumerate(items):
+            if str(it.get("kind") or "").lower() == "video":
+                cand = str(it.get("video_path") or it.get("path") or "")
+                if cand and os.path.isfile(cand):
+                    v_idx = idx
+                    v_path = cand
+                    v_transfer = str(it.get("video_transfer") or "")
+                    v_boomerang = bool(it.get("boomerang", False))
+                    v_duration = float(it.get("duration") or 0.0)
+                    break
+        if v_idx < 0:
+            vid = b.get("video")
+            if isinstance(vid, dict) and not vid.get("is_still") and vid.get("path") and os.path.isfile(vid["path"]):
+                si = int(vid.get("slot_index", 0))
+                if 0 <= si < len(items):
+                    v_idx = si
+                    v_path = str(vid["path"])
+                    v_transfer = str(vid.get("transfer") or "")
+                    v_boomerang = bool(vid.get("boomerang", False))
+                    v_duration = float(vid.get("duration") or 0.0)
+        if v_idx < 0 or not v_path:
+            self.stop_video_player()
+            return
+        bid = f"{b.get('bundle_id')}:{v_idx}:{v_path}:{int(v_boomerang)}"
         if bid == self._active_video_id and self.video_player is not None:
             return
         self.stop_video_player()
-        items = b.get("items") or []
-        if not items:
-            return
-        tw, th = int(items[0].get("base_w") or 0), int(items[0].get("base_h") or 0)
-        if tw >= 16 and th >= 16 and os.path.isfile(vid["path"]):
+        v_item = items[v_idx]
+        tw, th = int(v_item.get("base_w") or 0), int(v_item.get("base_h") or 0)
+        v_fps = float(v_item.get("fps") or 0.0)
+        if tw >= 16 and th >= 16:
             self._active_video_id = bid
-            self.video_player = AsyncVideoPlayer(Path(vid["path"]), tw, th, max_fps=24.0)
+            self.video_card_idx = v_idx
+            self.renderer.video_card_idx = v_idx
+            self.renderer.video_loop_dim = 1.0
+            # Tier 1: Zero-Copy D3D11 GPU Video Decoder (10-bit P010 / 8-bit NV12 -> PSVideoCard HLSL)
+            if not v_boomerang and self.renderer.dxgi_mgr is not None:
+                try:
+                    self.video_player = D3D11ZeroCopyVideoPlayer(
+                        Path(v_path),
+                        self.renderer.device,
+                        self.renderer.ctx,
+                        self.renderer.dxgi_mgr,
+                        transfer=v_transfer,
+                        duration=v_duration,
+                        src_fps=v_fps,
+                    )
+                    return
+                except Exception as err:
+                    LOG.info("Tier-1 zero-copy GPU video unavailable for %s (%s); using Tier-2 FFmpeg pacer", Path(v_path).name, err)
+            # Tier 2: Ring-buffered FFmpeg d3d11va / Boomerang RAM ping-pong
+            self.video_player = AsyncVideoPlayer(
+                Path(v_path), tw, th, max_fps=60.0,
+                transfer=v_transfer, boomerang=v_boomerang, duration=v_duration, src_fps=v_fps,
+            )
 
     def close(self) -> None:
         self.stop_video_player()
@@ -1945,9 +2099,22 @@ def run_app(windowed: bool = False, inspect: bool = False, no_bg_threads: bool =
     if not inspect:
         smtc.start()
 
+    paused_lock = threading.Lock()
+    paused_monitors: set[str] = set()
+
+    def _get_paused_monitors() -> set[str]:
+        with paused_lock:
+            return set(paused_monitors)
+
     if not no_bg_threads and not inspect:
         threading.Thread(target=col.run, args=(ROOT, cache, False), daemon=True, name="luminadesk-collector").start()
-        threading.Thread(target=pf.run_daemon, args=(ROOT, cache, False), daemon=True, name="luminadesk-gallery").start()
+        threading.Thread(
+            target=pf.run_daemon,
+            args=(ROOT, cache, False),
+            kwargs={"get_paused_monitors": _get_paused_monitors},
+            daemon=True,
+            name="luminadesk-gallery",
+        ).start()
 
     state_path = cache / "state.json"
     pid_path = cache / "instance.pid"
@@ -1965,6 +2132,59 @@ def run_app(windowed: bool = False, inspect: bool = False, no_bg_threads: bool =
     monitors: list[dict] = []
     focused_mon: str | None = None
     focused_idx: int = 0
+    video_muted: bool = True
+    audio_player: AsyncVideoAudioPlayer | None = None
+    audio_video_key: str = ""
+    user_paused: bool = False
+
+    def _active_audible_video() -> tuple[MonitorSurface | None, dict | None]:
+        """Return (surface, video_item) for the single active audible video across ALL monitors."""
+        for surf in surfaces.values():
+            if surf.video_player is None or surf.video_card_idx < 0:
+                continue
+            cf = surf.renderer.cur_frame
+            if not cf:
+                continue
+            items = cf["bundle"].get("items") or []
+            if 0 <= surf.video_card_idx < len(items):
+                v_it = items[surf.video_card_idx]
+                # IG-style Boomerang clips are strictly silent (audio stripped)
+                if v_it.get("has_audio", True) and not v_it.get("boomerang", False):
+                    return surf, v_it
+        return None, None
+
+    def _stop_audio_player() -> None:
+        nonlocal audio_player, audio_video_key
+        if audio_player is not None:
+            audio_player.stop()
+            audio_player = None
+            audio_video_key = ""
+
+    def _sync_audio_player() -> None:
+        nonlocal audio_player, audio_video_key, video_muted
+        vsurf, v_it = _active_audible_video()
+        if vsurf is None or v_it is None:
+            _stop_audio_player()
+            video_muted = True
+            return
+        vpath = str(v_it.get("video_path") or v_it.get("path") or "")
+        vkey = f"{vsurf.connector}:{vsurf._active_video_id}:{vpath}"
+        if audio_video_key and audio_video_key != vkey:
+            # New video arrived -> stop previous audio and default back to muted cleanly
+            _stop_audio_player()
+            video_muted = True
+            return
+        if video_muted or events["session_locked"] or user_paused:
+            _stop_audio_player()
+            return
+        if audio_player is None and vpath and os.path.isfile(vpath):
+            dur = float(v_it.get("duration") or 0.0)
+            elapsed = max(0.0, time.monotonic() - vsurf.video_player.started_at) if vsurf.video_player else 0.0
+            offset = (elapsed % dur) if dur > 0.5 else 0.0
+            audio_video_key = vkey
+            audio_player = AsyncVideoAudioPlayer(Path(vpath), start_offset_sec=offset)
+        if audio_player is not None:
+            audio_player.set_paused(bool(vsurf.covered and not windowed))
 
     def _default_focus_mon() -> str | None:
         for name, surf in surfaces.items():
@@ -1972,24 +2192,44 @@ def run_app(windowed: bool = False, inspect: bool = False, no_bg_threads: bool =
                 return name
         return next(iter(surfaces.keys()), None)
 
-    def _focused_photo_source() -> tuple[dict | None, int]:
+    def _focused_photo_source() -> tuple[dict | None, int, bool]:
         nonlocal focused_mon, focused_idx
         if focused_mon not in surfaces:
             focused_mon = _default_focus_mon()
             focused_idx = 0
         if focused_mon and focused_mon in surfaces:
-            cf = surfaces[focused_mon].renderer.cur_frame
+            surf = surfaces[focused_mon]
+            cf = surf.renderer.cur_frame
             if cf:
                 items = cf["bundle"].get("items") or []
                 idx = max(0, min(focused_idx, max(0, len(items) - 1)))
-                return cf["bundle"], idx
-        return None, 0
+                return cf["bundle"], idx, bool(surf.renderer.hdr_active)
+        return None, 0, False
 
     def _refresh_all_huds() -> None:
-        pf_bundle, pf_idx = _focused_photo_source()
+        pf_bundle, pf_idx, pf_hdr = _focused_photo_source()
+        has_audible = (_active_audible_video()[0] is not None)
         for surf in surfaces.values():
             if surf.renderer.has_hud:
-                surf.queue_hud(settings, state, last_music, photo_frame=pf_bundle, photo_selected_idx=pf_idx)
+                surf.queue_hud(
+                    settings, state, last_music,
+                    photo_frame=pf_bundle, photo_selected_idx=pf_idx, photo_display_hdr=pf_hdr,
+                    video_muted=video_muted, has_audible_media=has_audible,
+                )
+
+    def _enforce_single_video_player() -> None:
+        """Guarantee at most ONE live video decoder plays across all monitors (prevents audio/visual clash)."""
+        active_v = [name for name, s in surfaces.items() if s.video_player is not None]
+        if len(active_v) <= 1:
+            return
+        # Prefer keeping video on the focused monitor, else first visible monitor
+        keeper = focused_mon if focused_mon in active_v else next(
+            (n for n in active_v if not surfaces[n].covered),
+            active_v[0],
+        )
+        for name in active_v:
+            if name != keeper:
+                surfaces[name].stop_video_player()
 
     def _sync_surfaces(cfg: dict) -> None:
         nonlocal monitors, applied_tb_style, focused_mon, focused_idx
@@ -2032,14 +2272,21 @@ def run_app(windowed: bool = False, inspect: bool = False, no_bg_threads: bool =
         if focused_mon not in surfaces:
             focused_mon = _default_focus_mon()
             focused_idx = 0
-        pf_bundle, pf_idx = _focused_photo_source()
+        _enforce_single_video_player()
+        _sync_audio_player()
+        pf_bundle, pf_idx, pf_hdr = _focused_photo_source()
+        has_audible = (_active_audible_video()[0] is not None)
         for name, surf in surfaces.items():
             if name == focused_mon:
                 surf.renderer.set_selected_idx(pf_idx)
             else:
                 surf.renderer.set_selected_idx(-1)
             if surf.renderer.has_hud:
-                surf.sync_initial_hud(cfg, state, last_music, photo_frame=pf_bundle, photo_selected_idx=pf_idx)
+                surf.sync_initial_hud(
+                    cfg, state, last_music,
+                    photo_frame=pf_bundle, photo_selected_idx=pf_idx, photo_display_hdr=pf_hdr,
+                    video_muted=video_muted, has_audible_media=has_audible,
+                )
 
         # Apply taskbar style if changed
         tb_style = str((cfg.get("taskbar") or {}).get("style") or "default").lower()
@@ -2057,8 +2304,9 @@ def run_app(windowed: bool = False, inspect: bool = False, no_bg_threads: bool =
     last_cover_t = 0.0
     last_zguard_t = 0.0
     last_pid_t = 0.0
-    user_paused = False
     t0 = time.monotonic()
+    winmm_timer = ctypes.WinDLL("winmm")
+    hi_res_timer_on = False
 
     msg = wintypes.MSG()
     try:
@@ -2106,6 +2354,7 @@ def run_app(windowed: bool = False, inspect: bool = False, no_bg_threads: bool =
                 u32.GetCursorPos(ctypes.byref(pt))
                 u32.SetForegroundWindow(ctrl_hwnd)
                 u32.TrackPopupMenu(menu, 0x0020 | 0x0002, pt.x, pt.y, 0, ctrl_hwnd, None)
+                u32.PostMessageW(ctrl_hwnd, 0, 0, 0)
                 u32.DestroyMenu(menu)
 
             if events["tray_cmd"]:
@@ -2148,6 +2397,23 @@ def run_app(windowed: bool = False, inspect: bool = False, no_bg_threads: bool =
                             s.needs_present = True
 
             # Check async HUD & Frame loaders for every active monitor surface
+            def _apply_surface_frame(surf: MonitorSurface, loaded_frame: dict) -> None:
+                nonlocal focused_idx, video_muted
+                old_vid_id = surf._active_video_id
+                surf.renderer.apply_preloaded_frame(loaded_frame, animate=True)
+                surf.sync_video_player()
+                _enforce_single_video_player()
+                if surf._active_video_id != old_vid_id:
+                    video_muted = True
+                _sync_audio_player()
+                if focused_mon == surf.connector:
+                    focused_idx = 0
+                    surf.renderer.set_selected_idx(0)
+                elif focused_mon in surfaces:
+                    surf.renderer.set_selected_idx(-1)
+                _refresh_all_huds()
+                surf.needs_present = True
+
             for s in surfaces.values():
                 if s.renderer.hud_worker:
                     ready_hud = s.renderer.hud_worker.pop_ready()
@@ -2156,20 +2422,26 @@ def run_app(windowed: bool = False, inspect: bool = False, no_bg_threads: bool =
                         s.needs_present = True
                 ready_frame = s.frame_loader.pop_ready()
                 if ready_frame is not None:
-                    s.renderer.apply_preloaded_frame(ready_frame, animate=True)
-                    s.sync_video_player()
-                    if focused_mon == s.connector:
-                        focused_idx = 0
-                        s.renderer.set_selected_idx(0)
-                    elif focused_mon in surfaces:
-                        s.renderer.set_selected_idx(-1)
-                    if focused_mon == s.connector or s.renderer.has_hud:
-                        _refresh_all_huds()
-                    s.needs_present = True
-                if s.video_player is not None:
+                    if s.covered and not windowed:
+                        # Defer applying until revealed so crossfade never snaps abruptly!
+                        s.deferred_frame = ready_frame
+                    else:
+                        _apply_surface_frame(s, ready_frame)
+                if s.video_player is not None and s.video_card_idx >= 0:
                     s.video_player.set_paused(events["session_locked"] or (s.covered and not windowed) or user_paused)
-                    vframe = s.video_player.pop_frame()
-                    if vframe is not None and s.renderer.update_video_card_rgba(vframe):
+                    gpu_bind, gpu_new = s.video_player.poll_gpu_frame()
+                    if gpu_bind is not None:
+                        s.renderer.video_gpu_binding = gpu_bind
+                        if gpu_new:
+                            s.needs_present = True
+                    else:
+                        s.renderer.video_gpu_binding = None
+                        vframe = s.video_player.pop_frame()
+                        if vframe is not None and s.renderer.update_video_card_rgba(vframe, s.video_card_idx):
+                            s.needs_present = True
+                    new_dim = s.video_player.get_loop_brightness()
+                    if abs(new_dim - s.renderer.video_loop_dim) > 0.002:
+                        s.renderer.video_loop_dim = new_dim
                         s.needs_present = True
 
             # 1Hz clock & telemetry refresh
@@ -2249,6 +2521,9 @@ def run_app(windowed: bool = False, inspect: bool = False, no_bg_threads: bool =
                                 if hov_glass == "btn_next":
                                     s.renderer.trigger_press("btn_next")
                                     s.needs_present = True
+                                elif hov_glass == "btn_audio" and _active_audible_video()[0] is not None:
+                                    s.renderer.trigger_press("btn_audio")
+                                    s.needs_present = True
 
                             if just_released and (now_t - last_click_ts) >= 0.18:
                                 if math.hypot(pt.x - down_pos[0], pt.y - down_pos[1]) < 6.0:
@@ -2257,6 +2532,12 @@ def run_app(windowed: bool = False, inspect: bool = False, no_bg_threads: bool =
                                         focused_mon = s.connector
                                         focused_idx = 0
                                         pf.send_control(cache, "next")
+                                        s.needs_present = True
+                                    elif hov_glass == "btn_audio" and _active_audible_video()[0] is not None:
+                                        last_click_ts = now_t
+                                        video_muted = not video_muted
+                                        _sync_audio_player()
+                                        _refresh_all_huds()
                                         s.needs_present = True
                                     elif hov_card >= 0 and (focused_mon != s.connector or hov_card != focused_idx):
                                         last_click_ts = now_t
@@ -2271,25 +2552,51 @@ def run_app(windowed: bool = False, inspect: bool = False, no_bg_threads: bool =
                                 s.renderer.set_hovered(-1, None)
                                 s.needs_present = True
 
-            # Independent per-monitor cover pause (500ms) & Z-order guard (2s)
-            if not windowed and (now_t - last_cover_t) >= 0.5:
+            # Independent per-monitor cover pause (350ms) & Z-order guard (2s)
+            if not windowed and (now_t - last_cover_t) >= 0.35:
                 last_cover_t = now_t
                 ignore_set = {ctrl_hwnd, *(s.hwnd for s in surfaces.values())}
+                new_paused: set[str] = set()
                 for s in surfaces.values():
                     m = s.monitor
+                    was_cov = s.covered
                     s.covered = is_monitor_covered(ignore_set, m["x"], m["y"], m["physical_w"], m["physical_h"])
+                    if events["session_locked"] or user_paused or s.covered:
+                        new_paused.add(s.connector)
+                    if was_cov and not s.covered:
+                        # Monitor just uncovered: reset animation delta clock so nothing jumps!
+                        s.renderer.reset_clock()
+                        if s.deferred_frame is not None:
+                            df = s.deferred_frame
+                            s.deferred_frame = None
+                            _apply_surface_frame(s, df)
+                        else:
+                            s.needs_present = True
+                with paused_lock:
+                    paused_monitors.clear()
+                    paused_monitors.update(new_paused)
+                _sync_audio_player()
+            elif windowed:
+                with paused_lock:
+                    paused_monitors.clear()
+                    if events["session_locked"] or user_paused:
+                        paused_monitors.update(surfaces.keys())
+                _sync_audio_player()
 
             if not windowed and (now_t - last_zguard_t) >= 2.0:
                 last_zguard_t = now_t
                 ensure_surfaces_below_defview([s.hwnd for s in surfaces.values()])
 
             any_animating = False
+            any_active_video = False
             for s in surfaces.values():
                 anim = s.renderer.is_animating()
                 if anim:
                     any_animating = True
+                if s.video_player is not None and not events["session_locked"] and (not s.covered or windowed) and not user_paused:
+                    any_active_video = True
                 if (s.needs_present or anim) and not events["session_locked"] and (not s.covered or windowed):
-                    s.renderer.draw_frame(settings, state, video_muted=True)
+                    s.renderer.draw_frame(settings, state, video_muted=video_muted)
                     s.needs_present = False
 
             if inspect and (now_t - t0) >= 0.35:
@@ -2332,9 +2639,30 @@ def run_app(windowed: bool = False, inspect: bool = False, no_bg_threads: bool =
                 col.atomic_write(cache / "verify_zorder.json", json.dumps(zlist, indent=2) + "\n")
                 break
 
+            # Scope 1ms OS timer resolution strictly while a live video is actively playing
+            if any_active_video and not hi_res_timer_on:
+                try:
+                    winmm_timer.timeBeginPeriod(1)
+                    hi_res_timer_on = True
+                except Exception:
+                    pass
+            elif not any_active_video and hi_res_timer_on:
+                try:
+                    winmm_timer.timeEndPeriod(1)
+                except Exception:
+                    pass
+                hi_res_timer_on = False
+
             if not any_animating:
-                time.sleep(0.025)
+                # 2ms pacing during active 60fps video keeps VSync latency < 2ms with near-0% CPU!
+                time.sleep(0.002 if any_active_video else 0.025)
     finally:
+        if hi_res_timer_on:
+            try:
+                winmm_timer.timeEndPeriod(1)
+            except Exception:
+                pass
+        _stop_audio_player()
         if applied_tb_style != "default":
             apply_taskbar_style("default")
         smtc.stop()

@@ -323,9 +323,11 @@ float4 PSCard(VSOut inp) : SV_Target {
         } else {
             if (is_p3) {
                 float3 lin = p3_linear_to_scrgb(srgb_to_linear(base_srgb));
-                photo_col = linear_to_srgb(saturate(lin)) * dim_factor;
+                photo_col = linear_to_srgb(saturate(lin * dim_factor));
+            } else if (dim_factor < 0.999) {
+                photo_col = linear_to_srgb(saturate(srgb_to_linear(base_srgb) * dim_factor));
             } else {
-                photo_col = base_srgb * dim_factor;
+                photo_col = base_srgb;
             }
         }
 
@@ -355,6 +357,260 @@ float4 PSCard(VSOut inp) : SV_Target {
         float3 acc_c = hdr_mode ? srgb_to_linear(accent_hover.rgb) : accent_hover.rgb;
         float3 white_c = float3(1.0, 1.0, 1.0);
         // Mix luminous white studio specular with subtle Material You accent on selected card
+        float3 rim_col = lerp(white_c, lerp(acc_c, white_c, 0.42 + 0.38 * top_left), sel_t);
+        float base_ra = 0.24 + 0.14 * top_left;
+        float sel_ra = lerp(base_ra, 0.68 + 0.26 * top_left, sel_t) + cur_glint;
+        float ra = saturate(rim_band * sel_ra) * alpha_mult;
+        out_rgb = rim_col * ra + out_rgb * (1.0 - ra);
+        out_a = ra + out_a * (1.0 - ra);
+    }
+
+    if (hdr_mode) {
+        out_rgb *= max(1.0, cursor_dim.w);
+    }
+    return float4(out_rgb, out_a);
+}
+
+// =========================================================================
+// PASS 2B: Zero-Copy GPU Video Card (D3D11 P010 / NV12 -> Exact HDR/SDR Spec)
+// =========================================================================
+// Decodes hardware-decoded Y + UV planes directly in VRAM with zero CPU copy,
+// zero CPU scaling, and zero CPU tonemapping. Implements docs/hdr-sdr-spec.md:
+//   - BT.2020 (HLG arib-std-b67 / PQ smpte2084) -> linear / 130 nits -> BT.709
+//     -> Hable(desat=0, peak=10.0) -> sRGB (or linear scRGB on HDR displays)
+//   - BT.709 SDR (NV12) -> full-range sRGB (or linear scRGB on HDR displays)
+//   - Adaptive 2x2 supersampling when downscaling >1.5x for alias-free 4K->card clarity
+
+Texture2D<float>  tVidY  : register(t0);
+Texture2D<float2> tVidUV : register(t1);
+
+cbuffer VideoCB : register(b1) {
+    // x=u0, y=v0, z=u1, w=v1 (display-space aspect-fill cover crop rect in [0..1])
+    float4 vid_uv_bounds;
+    // x=rot_steps (0,1,2,3 CW 90deg), y=transfer_mode (0=SDR709, 1=HLG2020, 2=PQ2020),
+    // z=is_full_range (0=TV, 1=PC), w=is_p010 (0=NV12, 1=P010)
+    float4 vid_params;
+    // x=tex_w, y=tex_h (padded GPU texture), z=active_w, w=active_h (valid coded rect)
+    float4 vid_tex_size;
+};
+
+float hlg_oetf_inv_ch(float v) {
+    v = saturate(v);
+    if (v <= 0.5) {
+        return (v * v) * (1.0 / 3.0);
+    }
+    return (exp((v - 0.55991073) / 0.17883277) + 0.28466892) * (1.0 / 12.0);
+}
+
+float pq_eotf_nits_ch(float v) {
+    v = saturate(v);
+    float m1 = 2610.0 / 16384.0;
+    float m2 = 2523.0 / 32.0;
+    float c1 = 3424.0 / 4096.0;
+    float c2 = 2413.0 / 128.0;
+    float c3 = 2392.0 / 128.0;
+    float vp = pow(max(v, 0.0), 1.0 / m2);
+    float num = max(vp - c1, 0.0);
+    float den = max(c2 - c3 * vp, 1e-6);
+    return 10000.0 * pow(num / den, 1.0 / m1);
+}
+
+float hable_curve(float x) {
+    const float a = 0.15;
+    const float b = 0.50;
+    const float c = 0.10;
+    const float d = 0.20;
+    const float e = 0.02;
+    const float f = 0.30;
+    return (x * (x * a + b * c) + d * e) / (x * (x * a + b) + d * f) - e / f;
+}
+
+float3 bt2020_linear_to_bt709(float3 c) {
+    return float3(
+         1.6604910 * c.r - 0.5876411 * c.g - 0.0728499 * c.b,
+        -0.1245505 * c.r + 1.1328999 * c.g - 0.0083494 * c.b,
+        -0.0181508 * c.r - 0.1005789 * c.g + 1.1187297 * c.b
+    );
+}
+
+float3 sample_video_yuv_to_rgb(float2 px_uv, float2 y_min_uv, float2 y_max_uv, float2 c_min_uv, float2 c_max_uv, bool is_p010, bool is_full, int tr_mode) {
+    float y_raw = tVidY.Sample(sLinear, clamp(px_uv, y_min_uv, y_max_uv));
+    float2 uv_raw = tVidUV.Sample(sLinear, clamp(px_uv, c_min_uv, c_max_uv));
+
+    float y_val;
+    float2 cbcr;
+    if (is_full) {
+        y_val = y_raw;
+        cbcr = uv_raw - float2(0.5, 0.5);
+    } else if (is_p010) {
+        // 10-bit P010 sits in upper 10 bits of uint16: Y in [64..940], UV in [64..960], mid=512
+        y_val = (y_raw - (4096.0 / 65535.0)) * (65535.0 / 56064.0);
+        cbcr = (uv_raw - (32768.0 / 65535.0)) * (65535.0 / 57344.0);
+    } else {
+        // 8-bit NV12 limited range: Y in [16..235], UV in [16..240], mid=128
+        y_val = (y_raw - (16.0 / 255.0)) * (255.0 / 219.0);
+        cbcr = (uv_raw - (128.0 / 255.0)) * (255.0 / 224.0);
+    }
+
+    float3 rgb;
+    if (tr_mode >= 1) {
+        // BT.2020 NCL YCbCr -> non-linear R'G'B'
+        rgb = float3(
+            y_val + 1.47460 * cbcr.y,
+            y_val - 0.16455313 * cbcr.x - 0.57135313 * cbcr.y,
+            y_val + 1.88140 * cbcr.x
+        );
+    } else {
+        // BT.709 YCbCr -> sRGB/BT.709 R'G'B'
+        rgb = float3(
+            y_val + 1.57480 * cbcr.y,
+            y_val - 0.18732427 * cbcr.x - 0.46812427 * cbcr.y,
+            y_val + 1.85560 * cbcr.x
+        );
+    }
+    return saturate(rgb);
+}
+
+float4 PSVideoCard(VSOut inp) : SV_Target {
+    float2 p_px = inp.uv;
+    float2 center = slot_rect.xy + slot_rect.zw * 0.5;
+    float2 half_sz = slot_rect.zw * 0.5;
+    float radius = min(card_params.x, min(half_sz.x, half_sz.y) * 0.5);
+    float alpha_mult = saturate(card_params.y);
+    float mscale = max(1.0, card_params.w);
+    bool hdr_mode = (flags.z > 0.5);
+    float sel_t = saturate(flags.w);
+    float hov_t = saturate(accent_hover.w);
+    float dim_factor = cursor_dim.z;
+
+    // 1. Dynamic elevated drop shadow (identical to PSCard)
+    float lift_boost = max(sel_t, hov_t * 0.65);
+    float sh_off_y = viewport_shadow.w * (1.0 + lift_boost * 0.55);
+    float2 shadow_p = p_px - (center + float2(0.0, sh_off_y));
+    float d_shadow = sd_rounded_box(shadow_p, half_sz, radius);
+    float shadow_sigma = max(10.0, 18.0 * mscale) * (1.0 + lift_boost * 0.45);
+    float shadow_cov = saturate(0.5 - 0.5 * tanh(d_shadow / (shadow_sigma * 0.65)));
+    float shadow_a = shadow_cov * ((92.0 + 48.0 * lift_boost) / 255.0) * alpha_mult;
+
+    float2 rel = p_px - center;
+    float d = sd_rounded_box(rel, half_sz, radius);
+    float2 nrm = sd_rounded_box_normal(rel, half_sz, radius);
+    float card_mask = 1.0 - smoothstep(-0.65, 0.65, d);
+
+    float3 out_rgb = float3(0.0, 0.0, 0.0);
+    float out_a = shadow_a;
+
+    // 2. Soft Material You ambient bloom halo behind selected card
+    if (sel_t > 0.005) {
+        float3 acc_c = hdr_mode ? srgb_to_linear(accent_hover.rgb) : accent_hover.rgb;
+        float glow_sigma = 16.0 * mscale;
+        float glow_cov = exp(-max(d, 0.0) / glow_sigma) * saturate(1.0 - max(d, 0.0) / (glow_sigma * 2.4));
+        float ga = glow_cov * 0.30 * sel_t * alpha_mult;
+        out_rgb = acc_c * ga + out_rgb * (1.0 - ga);
+        out_a = ga + out_a * (1.0 - ga);
+    }
+
+    // 3. Zero-copy GPU YUV/P010 decode + canonical HDR->SDR tonemapping
+    // Compute screen-space gradients outside branches for clean 2x2 pixel-quad derivatives
+    float2 tex_uv = saturate((p_px - slot_rect.xy) / max(float2(1.0, 1.0), slot_rect.zw));
+    float2 duv = lerp(vid_uv_bounds.xy, vid_uv_bounds.zw, tex_uv);
+    int rot = (int)round(vid_params.x);
+    float2 suv = duv;
+    if (rot == 1)      suv = float2(duv.y, 1.0 - duv.x);
+    else if (rot == 2) suv = float2(1.0 - duv.x, 1.0 - duv.y);
+    else if (rot == 3) suv = float2(1.0 - duv.y, duv.x);
+
+    float2 tex_sz = max(float2(16.0, 16.0), vid_tex_size.xy);
+    float2 act_sz = max(float2(16.0, 16.0), vid_tex_size.zw);
+    float2 px_uv = suv * (act_sz / tex_sz);
+    float2 duv_dx = ddx(px_uv);
+    float2 duv_dy = ddy(px_uv);
+    float texels_per_px = max(length(duv_dx * tex_sz), length(duv_dy * tex_sz));
+
+    if (card_mask > 0.001) {
+        float2 y_min_uv = 0.5 / tex_sz;
+        float2 y_max_uv = (act_sz - 0.5) / tex_sz;
+        float2 c_min_uv = 1.0 / tex_sz;
+        float2 c_max_uv = (act_sz - 1.0) / tex_sz;
+
+        int tr_mode = (int)round(vid_params.y);
+        bool is_full = (vid_params.z > 0.5);
+        bool is_p010 = (vid_params.w > 0.5);
+
+        // Adaptive 2x2 rotated-grid supersampling when downscaling > 1.5x (4K -> card stays razor sharp!)
+        float3 rgb_nl;
+        if (texels_per_px > 1.5) {
+            float2 o1 = 0.25 * duv_dx + 0.125 * duv_dy;
+            float2 o2 = -0.125 * duv_dx + 0.25 * duv_dy;
+            rgb_nl = 0.25 * (
+                sample_video_yuv_to_rgb(px_uv + o1, y_min_uv, y_max_uv, c_min_uv, c_max_uv, is_p010, is_full, tr_mode) +
+                sample_video_yuv_to_rgb(px_uv - o1, y_min_uv, y_max_uv, c_min_uv, c_max_uv, is_p010, is_full, tr_mode) +
+                sample_video_yuv_to_rgb(px_uv + o2, y_min_uv, y_max_uv, c_min_uv, c_max_uv, is_p010, is_full, tr_mode) +
+                sample_video_yuv_to_rgb(px_uv - o2, y_min_uv, y_max_uv, c_min_uv, c_max_uv, is_p010, is_full, tr_mode)
+            );
+        } else {
+            rgb_nl = sample_video_yuv_to_rgb(px_uv, y_min_uv, y_max_uv, c_min_uv, c_max_uv, is_p010, is_full, tr_mode);
+        }
+
+        float3 lin709;
+        if (tr_mode == 1) {
+            // HLG (arib-std-b67): inverse OETF + ITU-R BT.2100 OOTF (1000 nits, gamma=1.2) -> linear / 130 nits
+            float3 e_sig = float3(hlg_oetf_inv_ch(rgb_nl.r), hlg_oetf_inv_ch(rgb_nl.g), hlg_oetf_inv_ch(rgb_nl.b));
+            float ys = dot(e_sig, float3(0.2627, 0.6780, 0.0593));
+            float ootf = (ys > 1e-8) ? (1000.0 * pow(ys, 0.2)) : 0.0;
+            float3 lin2020 = (e_sig * ootf) * (1.0 / 130.0);
+            lin709 = max(bt2020_linear_to_bt709(lin2020), 0.0);
+            float sig = max(max(lin709.r, lin709.g), lin709.b);
+            if (sig > 1e-6) {
+                float sig_new = hable_curve(sig) / hable_curve(10.0);
+                lin709 = saturate(lin709 * (sig_new / sig));
+            }
+        } else if (tr_mode == 2) {
+            // PQ (smpte2084): ST 2084 EOTF -> linear / 130 nits -> BT.709 -> Hable(desat=0, peak=10.0)
+            float3 lin2020 = float3(pq_eotf_nits_ch(rgb_nl.r), pq_eotf_nits_ch(rgb_nl.g), pq_eotf_nits_ch(rgb_nl.b)) * (1.0 / 130.0);
+            lin709 = max(bt2020_linear_to_bt709(lin2020), 0.0);
+            float sig = max(max(lin709.r, lin709.g), lin709.b);
+            if (sig > 1e-6) {
+                float sig_new = hable_curve(sig) / hable_curve(10.0);
+                lin709 = saturate(lin709 * (sig_new / sig));
+            }
+        } else {
+            // SDR BT.709
+            lin709 = srgb_to_linear(rgb_nl);
+        }
+
+        float3 photo_col;
+        if (hdr_mode) {
+            photo_col = lin709 * dim_factor;
+        } else if (tr_mode >= 1 || dim_factor < 0.999) {
+            photo_col = linear_to_srgb(saturate(lin709 * dim_factor));
+        } else {
+            photo_col = rgb_nl;
+        }
+
+        if (hov_t > 0.01) {
+            float dist_cur = length(p_px - cursor_dim.xy) / max(240.0, length(half_sz));
+            float sheen = exp(-dist_cur * dist_cur * 4.5) * 0.055 * hov_t;
+            photo_col += float3(sheen, sheen, sheen);
+        }
+
+        float pa = card_mask * alpha_mult;
+        out_rgb = photo_col * pa + out_rgb * (1.0 - pa);
+        out_a = pa + out_a * (1.0 - pa);
+    }
+
+    // 4. Apple Specular Bevel Rim (identical to PSCard)
+    float rim_w = (1.35 + 0.85 * sel_t + 0.40 * hov_t) * mscale;
+    float rim_band = 1.0 - smoothstep(-0.55, 0.55, abs(d + 0.45 * rim_w) - 0.5 * rim_w);
+    if (rim_band > 0.001) {
+        float2 studio_dir = normalize(float2(-0.55, -0.83));
+        float top_left = saturate(dot(nrm, studio_dir) * 0.5 + 0.5);
+        float2 to_cur = cursor_dim.xy - p_px;
+        float cur_dist = length(to_cur);
+        float cur_glint = exp(-cur_dist * cur_dist / (320.0 * 320.0 * mscale * mscale)) * (0.45 * hov_t + 0.35 * sel_t);
+
+        float3 acc_c = hdr_mode ? srgb_to_linear(accent_hover.rgb) : accent_hover.rgb;
+        float3 white_c = float3(1.0, 1.0, 1.0);
         float3 rim_col = lerp(white_c, lerp(acc_c, white_c, 0.42 + 0.38 * top_left), sel_t);
         float base_ra = 0.24 + 0.14 * top_left;
         float sel_ra = lerp(base_ra, 0.68 + 0.26 * top_left, sel_t) + cur_glint;

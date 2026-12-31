@@ -110,8 +110,9 @@ Inform the user that they can double-click or right-click the **LuminaDesk** sys
 
 ---
 
-## 4. Platform Expansion Guidelines (macOS & Linux)
+## 4. Platform Expansion & Color Pipeline Guidelines (macOS & Linux)
 
-When implementing the **macOS** (`platforms/macos/`) or **Linux** (`platforms/linux/`) native GPU shells:
+When implementing the **macOS** (`platforms/macos/`) or **Linux** (`platforms/linux/`) native GPU shells, or modifying video/photo color handling:
+- **Strictly adhere to [docs/hdr-sdr-spec.md](docs/hdr-sdr-spec.md)** — never change HDR→SDR tonemapping parameters (`npl=130, hable, desat=0, iec61966-2-1, m=gbr:r=pc`), duplicate filter strings across files, or relax the output-aware `HDR` badge contract without updating the spec and passing `test_hdr_video_sdr_tonemap_baseline_and_parity`.
 - Preserve the exact JSON contracts in [docs/architecture.md](docs/architecture.md) (`state.json` and `frame_<monitor>.json`).
-- Port `assets/shaders/luminadesk.hlsl` faithfully to Metal (`luminadesk.metal`) or GLSL so Apple Liquid Glass refraction, WCAG AA tint floors, and spatial RBF gradients remain visually identical across all three platforms.
+- Port `assets/shaders/luminadesk.hlsl` faithfully to Metal (`luminadesk.metal`) or GLSL so Apple Liquid Glass refraction, WCAG AA tint floors, linear-light card dimming, and spatial RBF gradients remain visually identical across all three platforms.

@@ -19,7 +19,7 @@ flowchart TB
         W1["Win32 Progman Z-Order Host\nSHELLDLL_DefView(Z=0) > LuminaDeskHost(Z=1..N) > WorkerW"]
         W2["D3D11 SwapChain (scRGB 16F / sRGB 8-bit)\nper-monitor SDRWhiteLevel 校準 + Apple HEIC Gain Map"]
         W3["HLSL Shader: Dual-Kawase + Apple Liquid Glass + 240Hz 彈簧物理"]
-        W4["Windows Media Foundation (NV12 硬解) / FFmpeg 動態影片"]
+        W4["零拷貝 D3D11 硬解 (Media Foundation P010/NV12 + PSVideoCard HLSL)\n＋ FFmpeg Ring-Buffer 自動備援（鎖定 60fps / ~0.3% CPU）"]
         W5["PDH + nvml.dll + PawnIO (WHQL) + WinRT SMTC (UTF-8 Base64)"]
     end
 
@@ -72,6 +72,8 @@ flowchart TB
 ---
 
 ## 3. HDR 與混搭螢幕亮度校準規範
+
+> 完整的 6 × 2 媒體色彩轉換矩陣、HDR 影片（HLG / PQ）→ SDR 標準還原濾鏡公式、防過曝反模式與自動化測試門檻，請務必遵守唯一基準文件：**[HDR / SDR 色彩與亮度基準規範（docs/hdr-sdr-spec.md）](hdr-sdr-spec.md)**。
 
 不同作業系統的 HDR 參考白定義不同，原生渲染殼必須嚴格遵守：
 

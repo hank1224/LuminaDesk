@@ -119,6 +119,7 @@ class SmtcMonitor:
             try:
                 self._proc = subprocess.Popen(
                     ["powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", _PS_SMTC_LOOP],
+                    stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.DEVNULL,
                     text=True,

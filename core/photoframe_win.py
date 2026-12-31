@@ -30,6 +30,7 @@ import random
 import re
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -155,9 +156,82 @@ class _MONITORINFOEXW(ctypes.Structure):
     ]
 
 
+class _LUID(ctypes.Structure):
+    _fields_ = [("LowPart", wintypes.DWORD), ("HighPart", wintypes.LONG)]
+
+
+class _DISPLAYCONFIG_DEVICE_INFO_HEADER(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_uint),
+        ("size", ctypes.c_uint),
+        ("adapterId", _LUID),
+        ("id", ctypes.c_uint),
+    ]
+
+
+class _DISPLAYCONFIG_SOURCE_DEVICE_NAME(ctypes.Structure):
+    _fields_ = [
+        ("header", _DISPLAYCONFIG_DEVICE_INFO_HEADER),
+        ("viewGdiDeviceName", ctypes.c_wchar * 32),
+    ]
+
+
+class _DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO(ctypes.Structure):
+    _fields_ = [
+        ("header", _DISPLAYCONFIG_DEVICE_INFO_HEADER),
+        ("value", ctypes.c_uint),
+        ("colorEncoding", ctypes.c_uint),
+        ("bitsPerColorChannel", ctypes.c_uint),
+    ]
+
+
+def _query_monitors_hdr_map() -> dict[str, bool]:
+    """Query exact per-monitor Windows HDR (Advanced Color Enabled) state via DisplayConfig."""
+    hdr_map: dict[str, bool] = {}
+    try:
+        u32 = ctypes.WinDLL("user32", use_last_error=True)
+        qdc_active = 2
+        n_paths = ctypes.c_uint(0)
+        n_modes = ctypes.c_uint(0)
+        if u32.GetDisplayConfigBufferSizes(qdc_active, ctypes.byref(n_paths), ctypes.byref(n_modes)) != 0:
+            return hdr_map
+        paths_buf = (ctypes.c_ubyte * (72 * n_paths.value))()
+        modes_buf = (ctypes.c_ubyte * (64 * n_modes.value))()
+        if u32.QueryDisplayConfig(
+            qdc_active, ctypes.byref(n_paths), paths_buf, ctypes.byref(n_modes), modes_buf, None
+        ) != 0:
+            return hdr_map
+        for i in range(n_paths.value):
+            off = i * 72
+            src_low, src_high, sid = struct.unpack_from("<IlI", paths_buf, off)
+            tgt_low, tgt_high, tid = struct.unpack_from("<IlI", paths_buf, off + 20)
+            sn = _DISPLAYCONFIG_SOURCE_DEVICE_NAME()
+            sn.header.type = 1  # DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME
+            sn.header.size = ctypes.sizeof(_DISPLAYCONFIG_SOURCE_DEVICE_NAME)
+            sn.header.adapterId = _LUID(src_low, src_high)
+            sn.header.id = sid
+            if u32.DisplayConfigGetDeviceInfo(ctypes.byref(sn)) != 0:
+                continue
+            dev = sn.viewGdiDeviceName.replace("\\\\.\\", "").strip().upper()
+            if not dev:
+                continue
+            ac = _DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO()
+            ac.header.type = 9  # DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO
+            ac.header.size = ctypes.sizeof(_DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO)
+            ac.header.adapterId = _LUID(tgt_low, tgt_high)
+            ac.header.id = tid
+            if u32.DisplayConfigGetDeviceInfo(ctypes.byref(ac)) == 0:
+                # Bit 1 = advancedColorEnabled (HDR active on this output)
+                hdr_map[dev] = bool(ac.value & 0x2)
+    except Exception:
+        pass
+    return hdr_map
+
+
 def query_all_monitors() -> list[dict]:
     """Enumerate all connected Windows displays with physical bounds, work area, and per-monitor DPI."""
     mons: list[dict] = []
+    hdr_map = _query_monitors_hdr_map()
     try:
         u32 = ctypes.WinDLL("user32", use_last_error=True)
         try:
@@ -206,7 +280,7 @@ def query_all_monitors() -> list[dict]:
                     logical_w=round(pw / scale),
                     logical_h=round(ph / scale),
                     taskbar_h=taskbar_h if taskbar_h > 0 else round(48 * scale),
-                    hdr_active=bool(mi.dwFlags & 1),
+                    hdr_active=bool(hdr_map.get(dev.upper(), False)),
                 ))
             return True
 
@@ -545,81 +619,85 @@ def extract_photo_metadata(
 def probe_video_info(path: Path) -> dict:
     info = dict(
         duration=0.0, width=0, height=0, fps=0.0, transfer="",
-        creation_time="", iso6709="", model="", rotation=0,
+        creation_time="", iso6709="", model="", rotation=0, has_audio=False,
     )
     ffprobe = find_tool("ffprobe")
-    if not ffprobe:
+    if ffprobe:
         try:
-            import video_win as vw
-            return vw.probe_video_mf(path)
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            proc = subprocess.run(
+                [
+                    ffprobe, "-v", "error", "-print_format", "json",
+                    "-show_format", "-show_streams", str(path),
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+                check=False,
+                creationflags=creationflags,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                data = json.loads(proc.stdout.decode("utf-8", errors="replace"))
+                fmt = data.get("format") or {}
+                ftags = {k.lower(): v for k, v in (fmt.get("tags") or {}).items()}
+                info["duration"] = float(fmt.get("duration") or 0.0)
+                info["creation_time"] = ftags.get("creation_time") or ftags.get("com.apple.quicktime.creationdate") or ""
+                info["iso6709"] = ftags.get("com.apple.quicktime.location.iso6709") or ftags.get("location") or ""
+                info["model"] = ftags.get("com.apple.quicktime.model") or ""
+                streams = data.get("streams") or []
+                v_streams = [s for s in streams if s.get("codec_type") == "video"]
+                info["has_audio"] = any(s.get("codec_type") == "audio" for s in streams)
+                if v_streams:
+                    st = v_streams[0]
+                    info["width"] = int(st.get("width") or 0)
+                    info["height"] = int(st.get("height") or 0)
+                    info["transfer"] = str(st.get("color_transfer") or "").lower()
+                    rfr = str(st.get("avg_frame_rate") or st.get("r_frame_rate") or "0/1")
+                    if "/" in rfr:
+                        num, den = rfr.split("/", 1)
+                        if float(den) > 0:
+                            info["fps"] = float(num) / float(den)
+                    for sd in st.get("side_data_list") or []:
+                        if "rotation" in sd:
+                            info["rotation"] = abs(int(sd["rotation"]))
+                if info["width"] > 0:
+                    return info
         except Exception as err:
-            LOG.debug("MF probe failed for %s: %s", path.name, err)
-            return info
+            LOG.warning("ffprobe failed for %s: %s", path.name, err)
+
     try:
-        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        out = subprocess.check_output(
-            [
-                ffprobe, "-v", "error", "-print_format", "json",
-                "-show_format", "-show_streams", "-select_streams", "v:0", str(path),
-            ],
-            text=True,
-            timeout=10,
-            creationflags=creationflags,
-        )
-        data = json.loads(out)
-        fmt = data.get("format") or {}
-        ftags = {k.lower(): v for k, v in (fmt.get("tags") or {}).items()}
-        info["duration"] = float(fmt.get("duration") or 0.0)
-        info["creation_time"] = ftags.get("creation_time") or ftags.get("com.apple.quicktime.creationdate") or ""
-        info["iso6709"] = ftags.get("com.apple.quicktime.location.iso6709") or ftags.get("location") or ""
-        info["model"] = ftags.get("com.apple.quicktime.model") or ""
-        streams = data.get("streams") or []
-        if streams:
-            st = streams[0]
-            info["width"] = int(st.get("width") or 0)
-            info["height"] = int(st.get("height") or 0)
-            info["transfer"] = str(st.get("color_transfer") or "").lower()
-            rfr = str(st.get("avg_frame_rate") or st.get("r_frame_rate") or "0/1")
-            if "/" in rfr:
-                num, den = rfr.split("/", 1)
-                if float(den) > 0:
-                    info["fps"] = float(num) / float(den)
-            for sd in st.get("side_data_list") or []:
-                if "rotation" in sd:
-                    info["rotation"] = abs(int(sd["rotation"]))
+        import video_win as vw
+        return vw.probe_video_mf(path)
     except Exception as err:
-        LOG.debug("ffprobe failed for %s: %s", path.name, err)
-    return info
+        LOG.warning("MF probe failed for %s: %s", path.name, err)
+        return info
 
 
 def extract_video_frame(path: Path, vinfo: dict) -> Image.Image:
+    import video_win as vw
+
     ffmpeg = find_tool("ffmpeg")
-    if not ffmpeg:
-        import video_win as vw
-        return vw.extract_video_frame_mf(path, vinfo)
-    dur = vinfo.get("duration") or 0.0
-    seek = min(dur * 0.2, 4.0) if dur > 1.2 else 0.0
-    is_hdr = vinfo.get("transfer") in ("arib-std-b67", "smpte2084")
-    vf = "thumbnail=24"
-    if is_hdr:
-        vf = (
-            "thumbnail=24,"
-            "zscale=t=linear:npl=100,format=gbrpf32le,"
-            "zscale=p=bt709,tonemap=tonemap=hable:desat=0,"
-            "zscale=t=bt709:m=bt709:r=tv,format=yuv420p"
-        )
-    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    cmd = [ffmpeg, "-v", "error"]
-    if seek > 0:
-        cmd += ["-ss", f"{seek:.2f}"]
-    cmd += ["-i", str(path), "-vf", vf, "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"]
-    proc = subprocess.run(cmd, capture_output=True, timeout=25, check=False, creationflags=creationflags)
-    if proc.returncode != 0 or not proc.stdout:
-        cmd_fb = [ffmpeg, "-v", "error", "-i", str(path), "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"]
-        proc = subprocess.run(cmd_fb, capture_output=True, timeout=20, check=False, creationflags=creationflags)
+    if ffmpeg:
+        dur = vinfo.get("duration") or 0.0
+        seek = min(dur * 0.2, 4.0) if dur > 1.2 else 0.0
+        is_hdr = vw.is_hdr_transfer(vinfo.get("transfer"))
+        vf = "thumbnail=24"
+        if is_hdr:
+            vf = f"thumbnail=24,{vw.build_hdr_to_sdr_tonemap_vf('rgb24')}"
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        cmd = [ffmpeg, "-v", "error"]
+        if seek > 0:
+            cmd += ["-ss", f"{seek:.2f}"]
+        cmd += ["-i", str(path), "-vf", vf, "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"]
+        proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=25, check=False, creationflags=creationflags)
         if proc.returncode != 0 or not proc.stdout:
-            raise RuntimeError(f"ffmpeg frame extract failed for {path.name}")
-    return Image.open(BytesIO(proc.stdout)).convert("RGB")
+            cmd_fb = [ffmpeg, "-v", "error", "-i", str(path), "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"]
+            proc = subprocess.run(cmd_fb, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=20, check=False, creationflags=creationflags)
+        if proc.returncode == 0 and proc.stdout:
+            return Image.open(BytesIO(proc.stdout)).convert("RGB")
+        LOG.warning("ffmpeg frame extract failed for %s, falling back to Media Foundation", path.name)
+    return vw.extract_video_frame_mf(path, vinfo)
 
 
 def extract_video_metadata(
@@ -675,7 +753,8 @@ def extract_video_metadata(
     fps = round(vinfo.get("fps") or 0)
     dur = vinfo.get("duration") or 0.0
     dur_str = f"{int(dur // 60)}:{int(dur % 60):02d}" if dur > 0 else ""
-    is_hdr = vinfo.get("transfer") in ("arib-std-b67", "smpte2084")
+    import video_win as vw
+    source_is_hdr = vw.is_hdr_transfer(vinfo.get("transfer"))
 
     parts = [res_label]
     if fps > 0:
@@ -689,6 +768,8 @@ def extract_video_metadata(
     return dict(
         path=str(path),
         kind="video",
+        video_path=str(path),
+        video_transfer=str(vinfo.get("transfer") or "").lower(),
         date=date_str,
         time=time_str,
         weekday=weekday_str,
@@ -705,7 +786,11 @@ def extract_video_metadata(
         resolution=res_str,
         file_size=_format_file_size(file_bytes),
         duration=dur,
-        is_hdr=is_hdr,
+        fps=round(float(vinfo.get("fps") or 0.0), 2),
+        has_audio=bool(vinfo.get("has_audio", False)),
+        source_is_hdr=source_is_hdr,
+        # Videos are tonemapped to 8-bit SDR RGBA frames, so never falsely badge as HDR output
+        is_hdr=False,
     )
 
 
@@ -883,12 +968,12 @@ class MediaLibrary:
             try:
                 vinfo = probe_video_info(path)
                 dur = float(vinfo.get("duration") or 0.0)
-                if not vinfo.get("width") or (dur > 0.0 and dur < 0.8):
+                if not vinfo.get("width") or (dur > 0.0 and dur < 0.4):
                     continue
                 still = extract_video_frame(path, vinfo)
                 return entry, vinfo, still
             except Exception as err:
-                LOG.debug("Skipping video %s: %s", entry["name"], err)
+                LOG.warning("Skipping video %s: %s", entry["name"], err)
                 self.bad_paths.add(entry["path"])
         return None
 
@@ -1059,6 +1144,44 @@ def _candidate_layouts(ratios: list[float], rect: tuple[int, int, int, int], gap
                 + _split_row(x + lw + gap, y, rw, th, [ratios[perm[1]], ratios[perm[2]]], gap)
                 + _split_row(x + lw + gap, y + th + gap, rw, bh, [ratios[perm[3]], ratios[perm[4]]], gap)
             )
+        return
+    if n == 6:
+        # 3x2 dual proportional rows (great for landscape & wide gallery_only screens)
+        for perm in (
+            [0, 1, 2, 3, 4, 5],
+            [0, 2, 4, 1, 3, 5],
+            [0, 3, 1, 4, 2, 5],
+            [1, 3, 5, 0, 2, 4],
+        ):
+            th = int(round((h - gap) * 0.50))
+            bh = h - gap - th
+            yield perm, (
+                _split_row(x, y, w, th, [ratios[perm[0]], ratios[perm[1]], ratios[perm[2]]], gap)
+                + _split_row(x, y + th + gap, w, bh, [ratios[perm[3]], ratios[perm[4]], ratios[perm[5]]], gap)
+            )
+        # 2x3 triple proportional rows (great for portrait-heavy sets)
+        r1 = int(round((h - 2 * gap) / 3.0))
+        r2 = r1
+        r3 = h - 2 * gap - r1 - r2
+        for perm in ([0, 1, 2, 3, 4, 5], [0, 3, 1, 4, 2, 5]):
+            yield perm, (
+                _split_row(x, y, w, r1, [ratios[perm[0]], ratios[perm[1]]], gap)
+                + _split_row(x, y + r1 + gap, w, r2, [ratios[perm[2]], ratios[perm[3]]], gap)
+                + _split_row(x, y + r1 + r2 + 2 * gap, w, r3, [ratios[perm[4]], ratios[perm[5]]], gap)
+            )
+        # Magazine asymmetric hero left + 2 top + 3 bottom on right
+        lw = int(round((w - gap) * 0.34))
+        rw = w - gap - lw
+        th = int(round((h - gap) * 0.50))
+        bh = h - gap - th
+        for hero in range(6):
+            others = [i for i in range(6) if i != hero]
+            perm = [hero] + others
+            yield perm, (
+                [(x, y, lw, h)]
+                + _split_row(x + lw + gap, y, rw, th, [ratios[others[0]], ratios[others[1]]], gap)
+                + _split_row(x + lw + gap, y + th + gap, rw, bh, [ratios[others[2]], ratios[others[3]], ratios[others[4]]], gap)
+            )
 
 
 def solve_collage(
@@ -1075,6 +1198,7 @@ def solve_collage(
         best_score = -1.0
         best_order = None
         best_slots = None
+        min_frac = 0.17 if len(cur) >= 6 else (0.21 if len(cur) == 5 else 0.24)
         for order, slots in _candidate_layouts(ratios, gallery_rect, gap):
             areas = []
             min_dim = 10**9
@@ -1082,7 +1206,7 @@ def solve_collage(
                 cw, ch = _contain_size(ratios[idx], sw, sh)
                 areas.append(cw * ch)
                 min_dim = min(min_dim, cw, ch)
-            if len(cur) >= 3 and min_dim < min(gw, gh) * 0.24:
+            if len(cur) >= 3 and min_dim < min(gw, gh) * min_frac:
                 continue
             coverage = sum(areas) / total_area
             balance = (min(areas) / max(areas)) if max(areas) > 0 else 0.0
@@ -1400,6 +1524,28 @@ def cleanup_old_bundles(frames_dir: Path, keep: int = 8) -> None:
         shutil.rmtree(stale, ignore_errors=True)
 
 
+DEFAULT_COUNT_WEIGHTS = [20.0, 30.0, 22.0, 14.0, 9.0, 5.0]
+MAX_COLLAGE_CARDS = 6
+
+
+def normalize_count_weights(raw_weights) -> list[float]:
+    """Return a validated 6-element non-negative weight vector for 1..6 cards."""
+    if isinstance(raw_weights, (list, tuple)) and len(raw_weights) >= 1:
+        cleaned = []
+        for i in range(MAX_COLLAGE_CARDS):
+            if i < len(raw_weights):
+                try:
+                    v = float(raw_weights[i])
+                    cleaned.append(max(0.0, v) if math.isfinite(v) else 0.0)
+                except (TypeError, ValueError):
+                    cleaned.append(0.0)
+            else:
+                cleaned.append(0.0)
+        if sum(cleaned) > 0.0:
+            return cleaned
+    return list(DEFAULT_COUNT_WEIGHTS)
+
+
 def prepare_next_frame(
     lib: MediaLibrary,
     geocoder: ReverseGeocoder,
@@ -1408,6 +1554,8 @@ def prepare_next_frame(
     on_geo_resolved=None,
     monitor: dict | None = None,
     layout_mode: str = "hud_and_gallery",
+    allow_video: bool = True,
+    force_video: bool = False,
 ) -> dict:
     t_start = time.perf_counter()
     pf_cfg = settings.get("photo_frame", {})
@@ -1417,34 +1565,103 @@ def prepare_next_frame(
     W, H = monitor["physical_w"], monitor["physical_h"]
     hud_rect, gallery_rect = compute_layout_geometry(monitor, settings, layout_mode=layout_mode)
     lang = str(pf_cfg.get("geocode_language") or "en")
-    include_videos = bool(pf_cfg.get("include_videos", False))
-    video_prob = float(pf_cfg.get("video_probability", 0.14))
+    include_videos = bool(pf_cfg.get("include_videos", True)) and bool(allow_video)
+    video_prob = max(0.0, min(1.0, float(pf_cfg.get("video_probability", 0.22))))
+    boomerang_enabled = bool(pf_cfg.get("boomerang_enabled", True))
+    boomerang_max_sec = max(1.0, min(30.0, float(pf_cfg.get("boomerang_max_seconds", 5.0))))
     radius_phys = max(16, round(22 * mscale))
     mon_tag = re.sub(r"[^A-Za-z0-9]", "", monitor.get("connector", "D1"))
     bundle_id = f"b_{mon_tag}_{int(time.time() * 1000)}_{random.randint(100, 999)}"
     bundle_dir = cache / "frames" / bundle_id
     bundle_dir.mkdir(parents=True, exist_ok=True)
 
-    choose_video = include_videos and bool(lib.videos) and (not lib.photos or random.random() < video_prob)
-    if choose_video:
-        picked = lib.pick_video()
-        if picked is not None:
-            entry, vinfo, still = picked
-            gradient, theme = compute_spatial_gradient_and_theme([still], [gallery_rect], monitor, settings, layout_mode=layout_mode)
-            fitted = ImageOps.contain(still, (gallery_rect[2], gallery_rect[3]), Image.Resampling.LANCZOS).convert("RGBA")
-            cw, ch = fitted.size
-            px = gallery_rect[0] + (gallery_rect[2] - cw) // 2
-            py = gallery_rect[1] + (gallery_rect[3] - ch) // 2
+    weights = normalize_count_weights(pf_cfg.get("count_weights"))
+    count = random.choices([1, 2, 3, 4, 5, 6], weights=weights, k=1)[0]
 
-            base_raw = bundle_dir / "still_0.rgba"
-            atomic_write_bytes(base_raw, fitted.tobytes())
+    # Unified Video-in-Collage: at most 1 live video card across ALL monitors!
+    want_video = include_videos and bool(lib.videos) and (force_video or not lib.photos or random.random() < video_prob)
+    combined: list[dict] = []
+    if want_video:
+        picked_v = lib.pick_video()
+        if picked_v is not None:
+            v_entry, v_info, v_still = picked_v
+            combined.append(dict(
+                kind="video",
+                entry=v_entry,
+                vinfo=v_info,
+                srgb=v_still,
+                base=v_still,
+                gainmap=None,
+                colorspace="srgb",
+                orig_size=v_still.size,
+            ))
 
+    need_photos = max(0, count - len(combined))
+    if need_photos > 0 and lib.photos:
+        for p_item in lib.pick_photos(need_photos):
+            p_item["kind"] = "photo"
+            combined.append(p_item)
+
+    if not combined and include_videos and lib.videos:
+        picked_v = lib.pick_video()
+        if picked_v is not None:
+            v_entry, v_info, v_still = picked_v
+            combined.append(dict(
+                kind="video",
+                entry=v_entry,
+                vinfo=v_info,
+                srgb=v_still,
+                base=v_still,
+                gainmap=None,
+                colorspace="srgb",
+                orig_size=v_still.size,
+            ))
+
+    if not combined:
+        raise RuntimeError("No readable photos or videos found in source directory")
+
+    # Randomize slot order before solving so the video card is not always stuck in slot 0
+    if len(combined) > 1:
+        random.shuffle(combined)
+
+    gap_phys = max(14, round(20 * mscale))
+    ordered, slots = solve_collage(combined, gallery_rect, gap_phys)
+    gradient, theme = compute_spatial_gradient_and_theme(
+        [it["srgb"] for it in ordered], slots, monitor, settings, layout_mode=layout_mode
+    )
+
+    items_meta = []
+    video_slot_index: int | None = None
+    video_payload = None
+
+    for idx, (it, (sx, sy, sw, sh)) in enumerate(zip(ordered, slots)):
+        fitted = ImageOps.contain(it["base"], (sw, sh), Image.Resampling.LANCZOS).convert("RGBA")
+        cw, ch = fitted.size
+        if it.get("kind") == "video":
+            # Ensure even pixel dimensions for hardware/YUV video decoders
+            ew = max(16, cw & ~1)
+            eh = max(16, ch & ~1)
+            if (ew, eh) != (cw, ch):
+                fitted = fitted.resize((ew, eh), Image.Resampling.LANCZOS)
+                cw, ch = ew, eh
+        px = sx + (sw - cw) // 2
+        py = sy + (sh - ch) // 2
+
+        base_raw = bundle_dir / f"card_{idx}.rgba"
+        atomic_write_bytes(base_raw, fitted.tobytes())
+
+        slot_phys = dict(x=px, y=py, w=cw, h=ch)
+        slot_logical = dict(x=round(px / mscale), y=round(py / mscale), w=round(cw / mscale), h=round(ch / mscale))
+
+        if it.get("kind") == "video":
             meta = extract_video_metadata(
-                Path(entry["path"]), vinfo, geocoder, lang,
-                allow_network=False, on_geo_resolved=on_geo_resolved,
+                Path(it["entry"]["path"]),
+                it["vinfo"],
+                geocoder,
+                lang,
+                allow_network=False,
+                on_geo_resolved=on_geo_resolved,
             )
-            slot_phys = dict(x=px, y=py, w=cw, h=ch)
-            slot_logical = dict(x=round(px / mscale), y=round(py / mscale), w=round(cw / mscale), h=round(ch / mscale))
             meta["slot"] = slot_logical
             meta["slot_phys"] = slot_phys
             meta["base_rgba_path"] = str(base_raw)
@@ -1452,94 +1669,58 @@ def prepare_next_frame(
             meta["base_h"] = ch
             meta["colorspace"] = "srgb"
             meta["gainmap_path"] = ""
-
-            payload = dict(
-                version=5,
-                bundle_id=bundle_id,
-                updated_at=0.0,
-                mode="video",
-                layout_mode=layout_mode,
-                monitor=monitor["connector"],
-                width=W,
-                height=H,
-                scale=mscale,
-                hud_rect_phys=dict(x=hud_rect[0], y=hud_rect[1], w=hud_rect[2], h=hud_rect[3]),
-                radius_phys=radius_phys,
-                crossfade_ms=int(pf_cfg.get("crossfade_ms", 1400)),
-                gradient=gradient,
-                theme=theme,
-                video=dict(
-                    path=entry["path"],
+            vid_dur = float(meta.get("duration") or 0.0)
+            is_boom = bool(boomerang_enabled and 0.0 < vid_dur <= boomerang_max_sec)
+            meta["boomerang"] = is_boom
+            if video_slot_index is None:
+                video_slot_index = idx
+                video_payload = dict(
+                    path=it["entry"]["path"],
+                    slot_index=idx,
+                    transfer=meta.get("video_transfer") or "",
+                    boomerang=is_boom,
                     is_still=False,
                     muted=True,
-                    duration=meta["duration"],
+                    duration=vid_dur,
                     slot=slot_logical,
                     slot_phys=slot_phys,
                     radius=round(radius_phys / mscale),
                     hdr_video_mode=str(pf_cfg.get("hdr_video_mode") or "tonemap"),
-                ),
-                items=[meta],
+                )
+        else:
+            gm_path_str = ""
+            is_hdr = False
+            if it.get("gainmap") is not None:
+                gm_resized = it["gainmap"].convert("L").resize((cw, ch), Image.Resampling.LANCZOS)
+                gm_raw = bundle_dir / f"card_{idx}.gain"
+                atomic_write_bytes(gm_raw, gm_resized.tobytes())
+                gm_path_str = str(gm_raw)
+                is_hdr = True
+
+            meta = extract_photo_metadata(
+                Path(it["entry"]["path"]),
+                geocoder,
+                lang,
+                allow_network=False,
+                on_geo_resolved=on_geo_resolved,
+                img_size=it["orig_size"],
+                is_hdr=is_hdr,
             )
-            return dict(payload=payload, prep_ms=round((time.perf_counter() - t_start) * 1000.0, 1))
+            meta["slot"] = slot_logical
+            meta["slot_phys"] = slot_phys
+            meta["base_rgba_path"] = str(base_raw)
+            meta["base_w"] = cw
+            meta["base_h"] = ch
+            meta["colorspace"] = it["colorspace"]
+            meta["gainmap_path"] = gm_path_str
 
-    weights = pf_cfg.get("count_weights")
-    if not (isinstance(weights, list) and len(weights) == 5 and sum(weights) > 0):
-        weights = [25, 35, 25, 10, 5]
-    count = random.choices([1, 2, 3, 4, 5], weights=weights, k=1)[0]
-    picked_photos = lib.pick_photos(count)
-    if not picked_photos:
-        raise RuntimeError("No readable photos found in source directory")
-
-    gap_phys = max(14, round(20 * mscale))
-    ordered, slots = solve_collage(picked_photos, gallery_rect, gap_phys)
-    gradient, theme = compute_spatial_gradient_and_theme(
-        [it["srgb"] for it in ordered], slots, monitor, settings, layout_mode=layout_mode
-    )
-
-    items_meta = []
-    for idx, (it, (sx, sy, sw, sh)) in enumerate(zip(ordered, slots)):
-        fitted = ImageOps.contain(it["base"], (sw, sh), Image.Resampling.LANCZOS).convert("RGBA")
-        cw, ch = fitted.size
-        px = sx + (sw - cw) // 2
-        py = sy + (sh - ch) // 2
-
-        base_raw = bundle_dir / f"card_{idx}.rgba"
-        atomic_write_bytes(base_raw, fitted.tobytes())
-
-        gm_path_str = ""
-        is_hdr = False
-        if it["gainmap"] is not None:
-            gm_resized = it["gainmap"].convert("L").resize((cw, ch), Image.Resampling.LANCZOS)
-            gm_raw = bundle_dir / f"card_{idx}.gain"
-            atomic_write_bytes(gm_raw, gm_resized.tobytes())
-            gm_path_str = str(gm_raw)
-            is_hdr = True
-
-        meta = extract_photo_metadata(
-            Path(it["entry"]["path"]),
-            geocoder,
-            lang,
-            allow_network=False,
-            on_geo_resolved=on_geo_resolved,
-            img_size=it["orig_size"],
-            is_hdr=is_hdr,
-        )
-        slot_phys = dict(x=px, y=py, w=cw, h=ch)
-        slot_logical = dict(x=round(px / mscale), y=round(py / mscale), w=round(cw / mscale), h=round(ch / mscale))
-        meta["slot"] = slot_logical
-        meta["slot_phys"] = slot_phys
-        meta["base_rgba_path"] = str(base_raw)
-        meta["base_w"] = cw
-        meta["base_h"] = ch
-        meta["colorspace"] = it["colorspace"]
-        meta["gainmap_path"] = gm_path_str
         items_meta.append(meta)
 
     payload = dict(
-        version=5,
+        version=6,
         bundle_id=bundle_id,
         updated_at=0.0,
-        mode="collage",
+        mode="video" if (len(items_meta) == 1 and video_slot_index == 0) else "collage",
         layout_mode=layout_mode,
         monitor=monitor["connector"],
         width=W,
@@ -1550,7 +1731,8 @@ def prepare_next_frame(
         crossfade_ms=int(pf_cfg.get("crossfade_ms", 1400)),
         gradient=gradient,
         theme=theme,
-        video=None,
+        video=video_payload,
+        video_slot_index=video_slot_index,
         items=items_meta,
     )
     return dict(payload=payload, prep_ms=round((time.perf_counter() - t_start) * 1000.0, 1))
@@ -1575,22 +1757,26 @@ class FramePrefetcher:
                 self.layout_mode = layout_mode
                 self._ready = None
 
-    def start(self, settings: dict) -> None:
+    def start(self, settings: dict, allow_video: bool = True) -> None:
         with self._lock:
             if self._ready is not None or (self._thread and self._thread.is_alive()):
                 return
             snap = json.loads(json.dumps(settings))
             mon = dict(self.monitor)
             lmode = self.layout_mode
-            t = threading.Thread(target=self._worker, args=(snap, mon, lmode), daemon=True, name=f"luminadesk-prefetch-{mon['connector']}")
+            t = threading.Thread(
+                target=self._worker, args=(snap, mon, lmode, allow_video),
+                daemon=True, name=f"luminadesk-prefetch-{mon['connector']}",
+            )
             self._thread = t
             t.start()
 
-    def _worker(self, settings: dict, mon: dict, lmode: str) -> None:
+    def _worker(self, settings: dict, mon: dict, lmode: str, allow_video: bool) -> None:
         try:
             bundle = prepare_next_frame(
                 self.lib, self.geocoder, settings, self.cache,
                 on_geo_resolved=self.on_geo_resolved, monitor=mon, layout_mode=lmode,
+                allow_video=allow_video,
             )
             with self._lock:
                 if self.layout_mode == lmode and self.monitor["connector"] == mon["connector"]:
@@ -1599,25 +1785,26 @@ class FramePrefetcher:
         except Exception as err:
             LOG.debug("Prefetch failed for %s: %s", mon["connector"], err)
 
-    def take(self, settings: dict) -> dict:
+    def take(self, settings: dict, allow_video: bool = True, force_video: bool = False) -> dict:
         with self._lock:
             ready = self._ready
             self._ready = None
             t = self._thread
             mon = dict(self.monitor)
             lmode = self.layout_mode
-        if ready is not None:
-            return ready
-        if t and t.is_alive():
+        if ready is None and t and t.is_alive():
             t.join(timeout=8.0)
             with self._lock:
                 ready = self._ready
                 self._ready = None
-            if ready is not None:
+        if ready is not None:
+            has_vid = any(it.get("kind") == "video" for it in (ready["payload"].get("items") or []))
+            if (allow_video or not has_vid) and (not force_video or has_vid):
                 return ready
         return prepare_next_frame(
             self.lib, self.geocoder, settings, self.cache,
             on_geo_resolved=self.on_geo_resolved, monitor=mon, layout_mode=lmode,
+            allow_video=allow_video, force_video=force_video,
         )
 
 
@@ -1662,7 +1849,75 @@ def send_control(cache: Path, cmd: str) -> int:
     return 0
 
 
-def run_daemon(root: Path, cache: Path, once: bool = False) -> None:
+class RotationScheduler:
+    """Per-monitor countdown timer that freezes while occluded/paused and adds a calm reveal grace window."""
+
+    def __init__(self, reveal_grace_seconds: float = 15.0):
+        self.reveal_grace_seconds = float(reveal_grace_seconds)
+        self.remaining: dict[str, float] = {}
+        self.was_paused: dict[str, bool] = {}
+
+    def trigger_now(self, monitor_name: str) -> None:
+        self.remaining[monitor_name] = 0.0
+
+    def reset(self, monitor_name: str, interval: float) -> None:
+        self.remaining[monitor_name] = max(1.0, float(interval))
+
+    def step(self, active_names: list[str], paused_names: set[str], interval: float, dt_sec: float) -> list[str]:
+        due: list[str] = []
+        dt_clamped = max(0.0, min(float(dt_sec), 5.0))
+        grace = min(self.reveal_grace_seconds, max(1.0, float(interval)))
+        for name in active_names:
+            is_paused = name in paused_names
+            if name not in self.remaining:
+                self.remaining[name] = 0.0
+                self.was_paused[name] = is_paused
+                due.append(name)
+                continue
+            prev_paused = self.was_paused.get(name, False)
+            self.was_paused[name] = is_paused
+            if is_paused:
+                # Freeze countdown completely while covered, locked, or paused
+                continue
+            if prev_paused and self.remaining[name] > 0.0:
+                # Calm grace window after uncovering a maximized window so wallpaper never snaps abruptly
+                self.remaining[name] = max(self.remaining[name], grace)
+                continue
+            self.remaining[name] -= dt_clamped
+            if self.remaining[name] <= 0.0:
+                due.append(name)
+        return due
+
+
+def pick_fair_video_monitor(due_names: list[str], all_active_names: list[str], bag: list[str]) -> str | None:
+    """Fair shuffle-bag monitor picker so videos distribute evenly across all active displays.
+
+    Guarantees no monitor suffers long streaks while keeping order natural and non-robotic.
+    """
+    if not due_names:
+        return None
+    active_set = set(all_active_names)
+    bag[:] = [m for m in bag if m in active_set]
+    due_set = set(due_names)
+    for idx, m in enumerate(bag):
+        if m in due_set:
+            return bag.pop(idx)
+    # Refill bag with all active monitors in shuffled order
+    refill = list(all_active_names)
+    random.shuffle(refill)
+    bag.extend(refill)
+    for idx, m in enumerate(bag):
+        if m in due_set:
+            return bag.pop(idx)
+    return random.choice(due_names)
+
+
+def run_daemon(
+    root: Path,
+    cache: Path,
+    once: bool = False,
+    get_paused_monitors=None,
+) -> None:
     cache.mkdir(parents=True, exist_ok=True)
     ctrl_dir = cache / "ctrl"
     ctrl_dir.mkdir(parents=True, exist_ok=True)
@@ -1673,7 +1928,8 @@ def run_daemon(root: Path, cache: Path, once: bool = False) -> None:
     payload_lock = threading.Lock()
     current_payloads: dict[str, dict] = {}
     prefetchers: dict[str, FramePrefetcher] = {}
-    deadlines: dict[str, float] = {}
+    scheduler = RotationScheduler(reveal_grace_seconds=15.0)
+    video_mon_bag: list[str] = []
     stopped = False
 
     def stop(*_):
@@ -1707,7 +1963,25 @@ def run_daemon(root: Path, cache: Path, once: bool = False) -> None:
     monitors = query_all_monitors()
     modes = resolve_monitor_modes(settings, monitors)
 
-    def _commit_monitor(mon: dict, lmode: str, cfg: dict):
+    def _payload_has_video(payload: dict | None) -> bool:
+        return bool(payload and any(it.get("kind") == "video" for it in (payload.get("items") or [])))
+
+    def _other_monitor_has_video(exclude_name: str, active_list: list[dict]) -> bool:
+        with payload_lock:
+            for m_other in active_list:
+                oname = m_other["connector"]
+                if oname != exclude_name and _payload_has_video(current_payloads.get(oname)):
+                    return True
+        return False
+
+    def _commit_monitor(
+        mon: dict,
+        lmode: str,
+        cfg: dict,
+        allow_video: bool = True,
+        force_video: bool = False,
+        prefetch_allow_video: bool | None = None,
+    ) -> bool:
         name = mon["connector"]
         pf_inst = prefetchers.get(name)
         if pf_inst is None:
@@ -1717,7 +1991,7 @@ def run_daemon(root: Path, cache: Path, once: bool = False) -> None:
             pf_inst.configure(mon, lmode)
 
         t_c = time.perf_counter()
-        bundle = pf_inst.take(cfg)
+        bundle = pf_inst.take(cfg, allow_video=allow_video, force_video=force_video)
         payload = bundle["payload"]
         payload["updated_at"] = time.time()
         txt = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
@@ -1727,17 +2001,21 @@ def run_daemon(root: Path, cache: Path, once: bool = False) -> None:
             if mon["primary"]:
                 atomic_write(cache / "frame.json", txt)
         cleanup_old_bundles(cache / "frames", keep=10)
+        n_vid = sum(1 for it in payload["items"] if it.get("kind") == "video")
+        n_pho = len(payload["items"]) - n_vid
         LOG.info(
-            "Committed %s [%s] (%d items, HDR=%s) in %.1f ms (prep %.1f ms)",
-            name, lmode, len(payload["items"]),
+            "Committed %s [%s] (%d photo + %d video, HDR=%s) in %.1f ms (prep %.1f ms)",
+            name, lmode, n_pho, n_vid,
             any(it.get("is_hdr") for it in payload["items"]),
             (time.perf_counter() - t_c) * 1000.0, bundle["prep_ms"],
         )
         if not once:
-            pf_inst.start(cfg)
+            pf_allow = allow_video if prefetch_allow_video is None else prefetch_allow_video
+            pf_inst.start(cfg, allow_video=pf_allow)
+        return n_vid > 0
 
     def _commit_synced(active_mons: list[dict], cfg: dict):
-        """Generate ONE shared media group and lay it out cleanly for every active monitor."""
+        """Generate ONE shared media group (photos + optional live video) and lay it out for every active monitor."""
         if not active_mons:
             return
         prim = next((m for m in active_mons if m["primary"]), active_mons[0])
@@ -1748,7 +2026,6 @@ def run_daemon(root: Path, cache: Path, once: bool = False) -> None:
         if not base_payload:
             return
         base_items = base_payload.get("items") or []
-        is_vid = (base_payload.get("mode") == "video")
         for m in active_mons:
             name = m["connector"]
             if name == prim_name:
@@ -1763,63 +2040,77 @@ def run_daemon(root: Path, cache: Path, once: bool = False) -> None:
                 bid = f"b_{mon_tag}_{int(time.time() * 1000)}_{random.randint(100, 999)}"
                 bdir = cache / "frames" / bid
                 bdir.mkdir(parents=True, exist_ok=True)
-                if is_vid and base_items:
-                    vpath = Path(base_items[0]["path"])
-                    vinfo = probe_video_info(vpath)
-                    still = extract_video_frame(vpath, vinfo)
-                    gradient, theme = compute_spatial_gradient_and_theme([still], [gallery_rect], m, cfg, layout_mode=lmode)
-                    fitted = ImageOps.contain(still, (gallery_rect[2], gallery_rect[3]), Image.Resampling.LANCZOS).convert("RGBA")
+                decoded = []
+                for bi in base_items:
+                    p = Path(bi["path"])
+                    if bi.get("kind") == "video":
+                        vinfo = probe_video_info(p)
+                        still = extract_video_frame(p, vinfo)
+                        decoded.append(dict(
+                            kind="video", entry={"path": str(p)}, vinfo=vinfo,
+                            srgb=still, base=still, gainmap=None, colorspace="srgb",
+                            orig_size=still.size, orig_meta=bi,
+                        ))
+                    else:
+                        srgb_img, base_img, gm, cs = decode_photo_with_hdr(p)
+                        decoded.append(dict(
+                            kind="photo", entry={"path": str(p)},
+                            srgb=srgb_img, base=base_img, gainmap=gm, colorspace=cs,
+                            orig_size=base_img.size, orig_meta=bi,
+                        ))
+                if not decoded:
+                    continue
+                gap_phys = max(14, round(20 * mscale))
+                ordered, slots = solve_collage(decoded, gallery_rect, gap_phys)
+                gradient, theme = compute_spatial_gradient_and_theme([it["srgb"] for it in ordered], slots, m, cfg, layout_mode=lmode)
+                items_meta = []
+                v_slot_idx = None
+                vid_obj = None
+                for idx_i, (it, (sx, sy, sw, sh)) in enumerate(zip(ordered, slots)):
+                    fitted = ImageOps.contain(it["base"], (sw, sh), Image.Resampling.LANCZOS).convert("RGBA")
                     cw, ch = fitted.size
-                    px = gallery_rect[0] + (gallery_rect[2] - cw) // 2
-                    py = gallery_rect[1] + (gallery_rect[3] - ch) // 2
-                    braw = bdir / "still_0.rgba"
+                    if it.get("kind") == "video":
+                        ew = max(16, cw & ~1)
+                        eh = max(16, ch & ~1)
+                        if (ew, eh) != (cw, ch):
+                            fitted = fitted.resize((ew, eh), Image.Resampling.LANCZOS)
+                            cw, ch = ew, eh
+                    px = sx + (sw - cw) // 2
+                    py = sy + (sh - ch) // 2
+                    braw = bdir / f"card_{idx_i}.rgba"
                     atomic_write_bytes(braw, fitted.tobytes())
-                    meta = dict(base_items[0])
+                    gm_str = ""
+                    if it.get("gainmap") is not None:
+                        graw = bdir / f"card_{idx_i}.gain"
+                        atomic_write_bytes(graw, it["gainmap"].convert("L").resize((cw, ch), Image.Resampling.LANCZOS).tobytes())
+                        gm_str = str(graw)
+                    meta = dict(it["orig_meta"])
                     slot_phys = dict(x=px, y=py, w=cw, h=ch)
                     slot_log = dict(x=round(px / mscale), y=round(py / mscale), w=round(cw / mscale), h=round(ch / mscale))
-                    meta.update(slot=slot_log, slot_phys=slot_phys, base_rgba_path=str(braw), base_w=cw, base_h=ch)
-                    vid_obj = dict(base_payload["video"], slot=slot_log, slot_phys=slot_phys, radius=round(radius_phys / mscale))
-                    payload = dict(
-                        base_payload, bundle_id=bid, updated_at=time.time(), layout_mode=lmode,
-                        monitor=name, width=W, height=H, scale=mscale,
-                        hud_rect_phys=dict(x=hud_rect[0], y=hud_rect[1], w=hud_rect[2], h=hud_rect[3]),
-                        radius_phys=radius_phys, gradient=gradient, theme=theme, video=vid_obj, items=[meta],
-                    )
-                else:
-                    decoded = []
-                    for bi in base_items:
-                        p = Path(bi["path"])
-                        srgb_img, base_img, gm, cs = decode_photo_with_hdr(p)
-                        decoded.append(dict(entry={"path": str(p)}, srgb=srgb_img, base=base_img, gainmap=gm, colorspace=cs, orig_size=base_img.size, aspect=base_img.size[0] / max(1, base_img.size[1]), orig_meta=bi))
-                    if not decoded:
-                        continue
-                    gap_phys = max(14, round(20 * mscale))
-                    ordered, slots = solve_collage(decoded, gallery_rect, gap_phys)
-                    gradient, theme = compute_spatial_gradient_and_theme([it["srgb"] for it in ordered], slots, m, cfg, layout_mode=lmode)
-                    items_meta = []
-                    for idx_i, (it, (sx, sy, sw, sh)) in enumerate(zip(ordered, slots)):
-                        fitted = ImageOps.contain(it["base"], (sw, sh), Image.Resampling.LANCZOS).convert("RGBA")
-                        cw, ch = fitted.size
-                        px = sx + (sw - cw) // 2
-                        py = sy + (sh - ch) // 2
-                        braw = bdir / f"card_{idx_i}.rgba"
-                        atomic_write_bytes(braw, fitted.tobytes())
-                        gm_str = ""
-                        if it["gainmap"] is not None:
-                            graw = bdir / f"card_{idx_i}.gain"
-                            atomic_write_bytes(graw, it["gainmap"].convert("L").resize((cw, ch), Image.Resampling.LANCZOS).tobytes())
-                            gm_str = str(graw)
-                        meta = dict(it["orig_meta"])
-                        slot_phys = dict(x=px, y=py, w=cw, h=ch)
-                        slot_log = dict(x=round(px / mscale), y=round(py / mscale), w=round(cw / mscale), h=round(ch / mscale))
-                        meta.update(slot=slot_log, slot_phys=slot_phys, base_rgba_path=str(braw), base_w=cw, base_h=ch, gainmap_path=gm_str)
-                        items_meta.append(meta)
-                    payload = dict(
-                        base_payload, bundle_id=bid, updated_at=time.time(), layout_mode=lmode,
-                        monitor=name, width=W, height=H, scale=mscale,
-                        hud_rect_phys=dict(x=hud_rect[0], y=hud_rect[1], w=hud_rect[2], h=hud_rect[3]),
-                        radius_phys=radius_phys, gradient=gradient, theme=theme, video=None, items=items_meta,
-                    )
+                    meta.update(slot=slot_log, slot_phys=slot_phys, base_rgba_path=str(braw), base_w=cw, base_h=ch, gainmap_path=gm_str)
+                    items_meta.append(meta)
+                    if it.get("kind") == "video" and v_slot_idx is None:
+                        v_slot_idx = idx_i
+                        vid_obj = dict(
+                            path=it["entry"]["path"],
+                            slot_index=idx_i,
+                            transfer=meta.get("video_transfer") or "",
+                            boomerang=bool(meta.get("boomerang", False)),
+                            is_still=False,
+                            muted=True,
+                            duration=float(meta.get("duration") or 0.0),
+                            slot=slot_log,
+                            slot_phys=slot_phys,
+                            radius=round(radius_phys / mscale),
+                            hdr_video_mode=str(cfg.get("photo_frame", {}).get("hdr_video_mode") or "tonemap"),
+                        )
+                payload = dict(
+                    base_payload, bundle_id=bid, updated_at=time.time(), layout_mode=lmode,
+                    monitor=name, width=W, height=H, scale=mscale,
+                    hud_rect_phys=dict(x=hud_rect[0], y=hud_rect[1], w=hud_rect[2], h=hud_rect[3]),
+                    radius_phys=radius_phys, gradient=gradient, theme=theme,
+                    video=vid_obj, video_slot_index=v_slot_idx, items=items_meta,
+                )
                 txt = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
                 with payload_lock:
                     current_payloads[name] = payload
@@ -1827,6 +2118,7 @@ def run_daemon(root: Path, cache: Path, once: bool = False) -> None:
             except Exception as err:
                 LOG.error("Failed synced frame for %s: %s", name, err)
 
+    prev_tick = time.monotonic()
     while not stopped:
         if settings_path.is_file():
             mt = settings_path.stat().st_mtime
@@ -1840,8 +2132,12 @@ def run_daemon(root: Path, cache: Path, once: bool = False) -> None:
                     for m in monitors:
                         mn = m["connector"]
                         if new_modes.get(mn) != modes.get(mn):
-                            deadlines[mn] = 0.0
+                            scheduler.trigger_now(mn)
                     modes = new_modes
+                    # Invalidate stale prefetched frames when settings change (e.g. weights or video prob)
+                    for pf_inst in prefetchers.values():
+                        with pf_inst._lock:
+                            pf_inst._ready = None
 
         pf_cfg = settings.get("photo_frame", {})
         raw_src = str(pf_cfg.get("source_dir") or "assets/demo/photos")
@@ -1853,6 +2149,7 @@ def run_daemon(root: Path, cache: Path, once: bool = False) -> None:
             if once:
                 raise RuntimeError(f"Source directory not found: {src}")
             time.sleep(5)
+            prev_tick = time.monotonic()
             continue
 
         if lib.source_dir != src or (not lib.photos and not lib.videos):
@@ -1860,44 +2157,84 @@ def run_daemon(root: Path, cache: Path, once: bool = False) -> None:
 
         interval = max(15.0, float(pf_cfg.get("interval_seconds", 300)))
         now = time.monotonic()
+        dt_sec = max(0.0, now - prev_tick)
+        prev_tick = now
 
+        manual_triggers: set[str] = set()
         # Process control commands (next [MONITOR] / reload)
         for raw in _poll_ctrl_commands(ctrl_dir):
             parts = raw.split()
             cmd = parts[0] if parts else ""
             if cmd == "next":
                 if len(parts) >= 2:
-                    deadlines[parts[1]] = 0.0
+                    scheduler.trigger_now(parts[1])
+                    manual_triggers.add(parts[1])
                 else:
                     for m in monitors:
                         if modes.get(m["connector"]) != "off":
-                            deadlines[m["connector"]] = 0.0
+                            scheduler.trigger_now(m["connector"])
+                            manual_triggers.add(m["connector"])
             elif cmd == "reload":
                 last_settings_mt = 0.0
+                for pf_inst in prefetchers.values():
+                    with pf_inst._lock:
+                        pf_inst._ready = None
                 for m in monitors:
-                    deadlines[m["connector"]] = 0.0
+                    if modes.get(m["connector"]) != "off":
+                        scheduler.trigger_now(m["connector"])
+                        manual_triggers.add(m["connector"])
 
         sync_gallery = bool((settings.get("monitors") or {}).get("sync_gallery", False))
         active_mons = [m for m in monitors if modes.get(m["connector"], "off") != "off"]
+        active_names = [m["connector"] for m in active_mons]
+        paused_names = set(get_paused_monitors()) if (get_paused_monitors is not None and not once) else set()
+        # Manual user clicks ('Next Photo' / 'reload') always execute immediately even if a monitor is paused
+        effective_paused = paused_names - manual_triggers
+        due_names = set(active_names) if once else set(scheduler.step(active_names, effective_paused, interval, dt_sec))
+
         if sync_gallery and len(active_mons) > 1:
-            if once or any(now >= deadlines.get(m["connector"], 0.0) for m in active_mons):
+            if once or bool(due_names):
                 try:
                     _commit_synced(active_mons, settings)
                 except Exception as err:
                     LOG.error("Failed synced compose: %s", err)
-                nxt = time.monotonic() + interval
                 for m in active_mons:
-                    deadlines[m["connector"]] = nxt
+                    scheduler.reset(m["connector"], interval)
         else:
-            for m in active_mons:
-                mn = m["connector"]
-                lmode = modes.get(mn, "off")
-                if once or now >= deadlines.get(mn, 0.0):
+            due_mons = [m for m in active_mons if once or m["connector"] in due_names]
+            if due_mons:
+                inc_vid = bool(pf_cfg.get("include_videos", True)) and bool(lib.videos)
+                vid_prob = max(0.0, min(1.0, float(pf_cfg.get("video_probability", 0.22))))
+                # Global Single-Video Exclusivity across ALL monitors!
+                # Check if any non-due (still-visible) monitor is ALREADY playing a video.
+                due_set = {m["connector"] for m in due_mons}
+                other_active_has_vid = any(
+                    _payload_has_video(current_payloads.get(m["connector"]))
+                    for m in active_mons
+                    if m["connector"] not in due_set
+                )
+                video_winner: str | None = None
+                if inc_vid and not other_active_has_vid and (not lib.photos or random.random() < vid_prob):
+                    video_winner = pick_fair_video_monitor(
+                        [m["connector"] for m in due_mons],
+                        active_names,
+                        video_mon_bag,
+                    )
+
+                for m in due_mons:
+                    mn = m["connector"]
+                    lmode = modes.get(mn, "off")
+                    is_winner = (mn == video_winner)
                     try:
-                        _commit_monitor(m, lmode, settings)
+                        _commit_monitor(
+                            m, lmode, settings,
+                            allow_video=is_winner,
+                            force_video=is_winner,
+                            prefetch_allow_video=(len(active_mons) == 1),
+                        )
                     except Exception as err:
                         LOG.error("Failed to compose frame for %s: %s", mn, err)
-                    deadlines[mn] = time.monotonic() + interval
+                    scheduler.reset(mn, interval)
 
         if once:
             return

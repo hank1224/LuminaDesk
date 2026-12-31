@@ -205,6 +205,8 @@ class HudCanvasRenderer:
         video_muted: bool = True,
         draw_card_backgrounds: bool = False,
         photo_frame: dict | None = None,
+        photo_display_hdr: bool = False,
+        has_audible_media: bool | None = None,
     ) -> Image.Image:
         # 1.5x supersampling gives crisp anti-aliased rings & typography at ~2.2x faster CPU speed
         ss = 1.5
@@ -408,7 +410,7 @@ class HudCanvasRenderer:
             cached = w_age > float(weather_cfg.get("stale_seconds") or 1800)
             draw_fitted_text(
                 f"{_fmt(weather.get('temperature'))}°C | {weather.get('description') or '--'}",
-                12, 154, 23, "YuPearl", 456, theme["text"],
+                12, 154, 23, "Metropolis", 456, theme["text"],
             )
             c1, c2, c3, c4 = 12, 104, 242, 330
             draw_text("Feels Like", c1, 184, 16, "Carlito", theme["muted"])
@@ -525,25 +527,36 @@ class HudCanvasRenderer:
         # Section Divider (y = 694)
         draw.line((sx(12), sx(694), sx(468), sx(694)), fill=_hex_rgba(theme["text"], 0.22), width=max(1, round(sx(1.0))))
 
-        # ROW 5: Boxed PHOTO / VIDEO INFO Card (456x150) — shows focused photo from ANY monitor
+        # ROW 5: Boxed PHOTO / VIDEO INFO Card (456x150) — shows focused photo/video from ANY monitor
         p_frame = photo_frame if photo_frame is not None else frame
         items = (p_frame or {}).get("items") or []
         sel_idx = max(0, min(selected_idx, max(0, len(items) - 1)))
         item = items[sel_idx] if items else None
-        is_video = bool((p_frame or {}).get("video") and not (p_frame["video"].get("is_still")))
+        if item is not None:
+            is_video = (str(item.get("kind") or "photo").lower() == "video")
+        else:
+            is_video = bool((p_frame or {}).get("video") and not (p_frame["video"].get("is_still")))
 
         draw_card(12, 716, 456, 150, theme["accent"], "normal", radius=20.0)
-        badge = "VIDEO" if is_video else "PHOTO"
-        draw_text(badge, 28, 740, 11, "Carlito", theme["accent"], 180, bold=True)
+        is_boomerang = bool(is_video and item and item.get("boomerang"))
+        badge = "VIDEO · BOOMERANG" if is_boomerang else ("VIDEO" if is_video else "PHOTO")
+        draw_text(badge, 28, 740, 11, "Carlito", theme["accent"], 190, bold=True)
 
         if item:
+            # Show HDR badge ONLY when the card is genuinely rendered in HDR on an HDR-active display
+            show_hdr_badge = bool(
+                photo_display_hdr
+                and not is_video
+                and item.get("is_hdr")
+                and bool(item.get("gainmap_path"))
+            )
             rx = 452.0
-            if item.get("is_hdr"):
+            if show_hdr_badge:
                 hdr_w = draw_text_right("HDR", rx, 740, 11, "Metropolis", theme["accent"], 42, bold=True)
                 rx -= hdr_w
             meta_tags = " · ".join(p for p in (item.get("megapixels"), item.get("format")) if p)
             if meta_tags:
-                pref = f"{meta_tags} · " if item.get("is_hdr") else meta_tags
+                pref = f"{meta_tags} · " if show_hdr_badge else meta_tags
                 draw_text_right(pref, rx, 740, 11, "Carlito", theme["muted"], 210, alpha=0.88)
 
             age_str = _format_relative_age(item.get("taken_ts"))
@@ -566,8 +579,12 @@ class HudCanvasRenderer:
 
         # ROW 6: Minimalist 2-Button Control Bar Labels
         draw_button(BTN_NEXT, "Next Photo", "next", active=True, highlighted=False)
-        audio_label = ("Sound Off" if video_muted else "Sound On") if is_video else "No Audio"
-        draw_button(BTN_AUDIO, audio_label, "audio", active=is_video, highlighted=is_video and not video_muted)
+        if has_audible_media is None:
+            can_play_audio = bool(is_video and not is_boomerang and (item.get("has_audio", True) if item else True))
+        else:
+            can_play_audio = bool(has_audible_media)
+        audio_label = ("Sound Off" if video_muted else "Sound On") if can_play_audio else "No Audible Media"
+        draw_button(BTN_AUDIO, audio_label, "audio", active=can_play_audio, highlighted=can_play_audio and not video_muted)
 
         return img.resize((max(64, width), max(64, height)), Image.Resampling.LANCZOS)
 

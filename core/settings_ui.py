@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""LuminaDesk v3 Native Dark Settings UI (DPI-Proof Scrollable Layout + Pinned Footer).
+"""LuminaDesk v4 Native Dark Settings UI (100% English, DPI-Proof Scrollable Layout + Pinned Footer).
 
 Launched from the System Tray icon ('Settings...' or tray double-click).
-Uses Win11 DWMWA_USE_IMMERSIVE_DARK_MODE + rounded corners, pins the Apply/Save bar
-to the bottom so it is NEVER clipped at 125%/150%/200% DPI scaling, edits settings.json
-atomically, toggles HKCU\\...\\Run auto-startup directly, and hot-reloads LuminaDesk live.
+Features:
+- Win11 DWMWA_USE_IMMERSIVE_DARK_MODE + rounded corners, pinned footer never clipped at any DPI.
+- Per-monitor layout modes (with real DisplayConfig HDR/SDR detection) + Dual-monitor sync toggle.
+- 1-6 Card Collage Weight Sliders with live auto-normalized percentages (no manual 100% math!).
+- Video-in-Collage Probability Slider (0-100%) + Liquid Glass / HDR / Taskbar / Auto-Start controls.
+- Atomic settings.json save + instant live hot-reload into running LuminaDesk.
 """
 from __future__ import annotations
 
@@ -63,40 +66,54 @@ def _apply_win11_dark_titlebar(tk_root: tk.Tk) -> None:
         pass
 
 
+def normalize_percentages(weights: list[float]) -> list[float]:
+    """Convert raw non-negative slider weights into exact percentages summing to 100.0."""
+    total = sum(max(0.0, float(w)) for w in weights)
+    if total <= 0.0:
+        return [0.0 for _ in weights]
+    return [max(0.0, float(w)) * 100.0 / total for w in weights]
+
+
 MODE_LABELS = {
-    "hud_and_gallery": "HUD + 照片拼貼",
-    "gallery_only": "純照片滿版（無監控、無留白）",
-    "off": "關閉（維持 Windows 原生桌布）",
+    "hud_and_gallery": "HUD + Photo Collage",
+    "gallery_only": "Full-Bleed Collage Only (Zero HUD Whitespace)",
+    "off": "Off (Keep Native Windows Wallpaper)",
 }
 LABEL_TO_MODE = {v: k for k, v in MODE_LABELS.items()}
 
 GLASS_LABELS = {
-    "regular": "Balanced Regular（平衡易讀・推薦）",
-    "clear": "Clear Luminous（更通透晶瑩）",
-    "frosted": "Frosted High-Contrast（高對比毛玻璃）",
+    "regular": "Balanced Regular (Recommended)",
+    "clear": "Clear Luminous (More Translucent)",
+    "frosted": "Frosted High-Contrast (Max Legibility)",
 }
 LABEL_TO_GLASS = {v: k for k, v in GLASS_LABELS.items()}
 
 HDR_LABELS = {
-    "auto": "自動偵測（HDR 螢幕依 Windows SDR 亮度滑桿校準）",
-    "off": "關閉 HDR（強制以 SDR 渲染）",
+    "auto": "Auto (Calibrated to Windows SDR Brightness Slider)",
+    "off": "Off (Force SDR Rendering on All Monitors)",
 }
 LABEL_TO_HDR = {v: k for k, v in HDR_LABELS.items()}
 
 TASKBAR_LABELS = {
-    "default": "Windows 預設（欲全透明請搭配 Store 版 TranslucentTB）",
-    "acrylic": "LuminaDesk 內建 Acrylic 毛玻璃（Win11 26H2 實測有效）",
-    "blur": "LuminaDesk 內建 Blur 模糊（實驗性）",
-    "clear": "LuminaDesk 內建 Clear 透明（Win11 26H2 可能被系統覆寫）",
+    "default": "Windows Default (Use Store TranslucentTB for Clear)",
+    "acrylic": "LuminaDesk Acrylic Glass (Win11 26H2 Verified)",
+    "blur": "LuminaDesk Blur (Experimental)",
+    "clear": "LuminaDesk Clear (May Be Overridden on Win11 26H2)",
 }
 LABEL_TO_TASKBAR = {v: k for k, v in TASKBAR_LABELS.items()}
 
 TEMP_FALLBACK_LABELS = {
-    "clock": "自動（優先 PawnIO 真實溫度，無感測器時顯示時脈 GHz）",
-    "clock_only": "純顯示 CPU 時脈 GHz（零核心驅動）",
-    "temp_only": "僅顯示溫度（無感測器時顯示 -- °C）",
+    "clock": "Auto (PawnIO Live Temp, Fallback to CPU Clock GHz)",
+    "clock_only": "CPU Clock GHz Only (Zero Kernel Driver)",
+    "temp_only": "Temperature Only (Show -- °C If Unavailable)",
 }
 LABEL_TO_TEMP_FB = {v: k for k, v in TEMP_FALLBACK_LABELS.items()}
+
+COUNT_PRESETS = {
+    "Balanced (1-6)": [20, 30, 22, 14, 9, 5],
+    "Single Focus": [65, 25, 10, 0, 0, 0],
+    "Gallery Wall (3-6)": [0, 10, 30, 25, 20, 15],
+}
 
 
 def open_settings_window(root_dir: Path = ROOT, auto_close_ms: int = 0) -> None:
@@ -116,8 +133,8 @@ def open_settings_window(root_dir: Path = ROOT, auto_close_ms: int = 0) -> None:
 
     win = tk.Tk()
     win.title("LuminaDesk Settings")
-    init_w = min(int(round(680 * dpi_scale)), int(prim["physical_w"] * 0.90))
-    init_h = min(int(round(780 * dpi_scale)), int(prim["physical_h"] * 0.86))
+    init_w = min(int(round(700 * dpi_scale)), int(prim["physical_w"] * 0.90))
+    init_h = min(int(round(820 * dpi_scale)), int(prim["physical_h"] * 0.88))
     min_w = int(round(560 * dpi_scale))
     min_h = int(round(520 * dpi_scale))
     win.geometry(f"{init_w}x{init_h}")
@@ -131,6 +148,7 @@ def open_settings_window(root_dir: Path = ROOT, auto_close_ms: int = 0) -> None:
     MUTED = "#9AA4B2"
     ACCENT = "#74B9FF"
     SUCCESS = "#6EE7B7"
+    WARN = "#FBBF24"
     win.configure(bg=BG)
     _apply_win11_dark_titlebar(win)
 
@@ -144,11 +162,12 @@ def open_settings_window(root_dir: Path = ROOT, auto_close_ms: int = 0) -> None:
     style.configure("Section.TLabel", background=CARD, foreground=ACCENT, font=("Segoe UI Semibold", 10))
     style.configure("Card.TLabel", background=CARD, foreground=FG, font=("Segoe UI", 10))
     style.configure("Muted.TLabel", background=CARD, foreground=MUTED, font=("Segoe UI", 9))
+    style.configure("Pct.TLabel", background=CARD, foreground=ACCENT, font=("Segoe UI Semibold", 10))
     style.configure("Card.TCheckbutton", background=CARD, foreground=FG, font=("Segoe UI", 10))
     style.map("Card.TCheckbutton", background=[("active", CARD)])
     style.configure("Accent.TButton", background="#2E6BE6", foreground="#FFFFFF", font=("Segoe UI Semibold", 10), padding=(16, 8))
     style.map("Accent.TButton", background=[("active", "#3D7BF2")])
-    style.configure("Dark.TButton", background="#2B3240", foreground=FG, font=("Segoe UI", 9), padding=(12, 7))
+    style.configure("Dark.TButton", background="#2B3240", foreground=FG, font=("Segoe UI", 9), padding=(10, 6))
     style.map("Dark.TButton", background=[("active", "#374052")])
     style.configure("TCombobox", fieldbackground="#2A303C", background="#2A303C", foreground=FG, arrowcolor=FG, bordercolor="#3B4558")
     style.map(
@@ -160,31 +179,39 @@ def open_settings_window(root_dir: Path = ROOT, auto_close_ms: int = 0) -> None:
         selectforeground=[("readonly", FG)],
     )
     style.configure("TEntry", fieldbackground="#2A303C", foreground=FG, insertcolor=FG, bordercolor="#3B4558")
+    style.configure(
+        "Dark.Horizontal.TScale",
+        background=CARD,
+        troughcolor="#2E3645",
+        bordercolor="#3B4558",
+        lightcolor=ACCENT,
+        darkcolor="#2E6BE6",
+    )
     win.option_add("*TCombobox*Listbox.background", "#252B36")
     win.option_add("*TCombobox*Listbox.foreground", FG)
     win.option_add("*TCombobox*Listbox.selectBackground", "#2E6BE6")
     win.option_add("*TCombobox*Listbox.selectForeground", "#FFFFFF")
     win.after(10, lambda: _apply_win11_dark_titlebar(win))
 
-    # ---- 1. PINNED HEADER (always visible at top) ----
+    # ---- 1. PINNED HEADER ----
     header = ttk.Frame(win, padding=(18, 14, 18, 8))
     header.pack(side="top", fill="x")
     ttk.Label(header, text="LuminaDesk Settings", style="Title.TLabel").pack(side="left")
     ttk.Label(header, text="Apple Liquid Glass · Multi-Monitor HDR", background=BG, foreground=MUTED, font=("Segoe UI", 9)).pack(side="right", pady=4)
 
-    # ---- 2. PINNED FOOTER ACTION BAR (packed BEFORE body so NEVER clipped at any DPI!) ----
+    # ---- 2. PINNED FOOTER ACTION BAR (packed BEFORE body so NEVER clipped at any DPI) ----
     tk.Frame(win, height=1, bg=BORDER).pack(side="bottom", fill="x")
     footer = ttk.Frame(win, style="Footer.TFrame", padding=(18, 10, 18, 12))
     footer.pack(side="bottom", fill="x")
 
-    status_var = tk.StringVar(value="修改完成後請按「套用並儲存」或「確定」，系統會即時熱更新。")
+    status_var = tk.StringVar(value="Click 'Apply & Save' or 'OK' to hot-reload changes immediately.")
     status_lbl = tk.Label(footer, textvariable=status_var, bg=FOOTER, fg=MUTED, font=("Segoe UI", 9), anchor="w")
     status_lbl.pack(fill="x", pady=(0, 8))
 
     btn_bar = ttk.Frame(footer, style="Footer.TFrame")
     btn_bar.pack(fill="x")
 
-    # ---- 3. SCROLLABLE BODY (fills remaining middle space cleanly) ----
+    # ---- 3. SCROLLABLE BODY ----
     body_wrap = ttk.Frame(win)
     body_wrap.pack(side="top", fill="both", expand=True)
 
@@ -216,16 +243,16 @@ def open_settings_window(root_dir: Path = ROOT, auto_close_ms: int = 0) -> None:
         ttk.Label(box, text=title, style="Section.TLabel").pack(anchor="w", pady=(0, 6))
         return box
 
-    # --- Card 1: Monitors ---
-    c_mon = make_card("雙螢幕顯示配置（支援無留白全幅純照片）")
+    # --- Card 1: Displays ---
+    c_mon = make_card("Multi-Monitor Layout")
     mon_vars: dict[str, tk.StringVar] = {}
     for m in monitors:
         name = m["connector"]
-        role = "主螢幕" if m["primary"] else "副螢幕"
+        role = "Primary" if m["primary"] else "Secondary"
         hdr_tag = " · HDR" if m.get("hdr_active") else " · SDR"
         row = ttk.Frame(c_mon, style="Card.TFrame")
         row.pack(fill="x", pady=3)
-        ttk.Label(row, text=f"{name}（{role} · {m['physical_w']}×{m['physical_h']}{hdr_tag}）", style="Card.TLabel", width=34).pack(side="left")
+        ttk.Label(row, text=f"{name} ({role} · {m['physical_w']}×{m['physical_h']}{hdr_tag})", style="Card.TLabel", width=38).pack(side="left", padx=(0, 8))
         v = tk.StringVar(value=MODE_LABELS.get(mon_modes.get(name, "off"), MODE_LABELS["off"]))
         mon_vars[name] = v
         cb = ttk.Combobox(row, textvariable=v, values=list(MODE_LABELS.values()), state="readonly")
@@ -234,7 +261,7 @@ def open_settings_window(root_dir: Path = ROOT, auto_close_ms: int = 0) -> None:
     mon_btn_row = ttk.Frame(c_mon, style="Card.TFrame")
     mon_btn_row.pack(fill="x", pady=(6, 0))
     sync_var = tk.BooleanVar(value=bool((settings.get("monitors") or {}).get("sync_gallery", False)))
-    ttk.Checkbutton(mon_btn_row, text="雙螢幕同步顯示同一組照片（取消則各自獨立）", variable=sync_var, style="Card.TCheckbutton").pack(side="left")
+    ttk.Checkbutton(mon_btn_row, text="Sync the same photo group across monitors", variable=sync_var, style="Card.TCheckbutton").pack(side="left")
 
     def swap_monitors():
         if len(monitors) >= 2:
@@ -244,73 +271,162 @@ def open_settings_window(root_dir: Path = ROOT, auto_close_ms: int = 0) -> None:
             mon_vars[n1].set(v0)
 
     if len(monitors) >= 2:
-        ttk.Button(mon_btn_row, text="左右對調模式", style="Dark.TButton", command=swap_monitors).pack(side="right")
+        ttk.Button(mon_btn_row, text="Swap Monitor Modes", style="Dark.TButton", command=swap_monitors).pack(side="right")
 
-    # --- Card 2: Gallery, Videos & Liquid Glass ---
-    c_gal = make_card("相簿、影片輪播與 Apple Liquid Glass 視覺")
+    # --- Card 2: Photo Wall, Live Video & Visual Style ---
+    c_gal = make_card("Photo Library, Live Videos & Liquid Glass")
     pf_cfg = settings.get("photo_frame") or {}
 
     r_dir = ttk.Frame(c_gal, style="Card.TFrame")
     r_dir.pack(fill="x", pady=3)
-    ttk.Label(r_dir, text="相片資料夾", style="Card.TLabel", width=14).pack(side="left")
+    ttk.Label(r_dir, text="Photo Folder", style="Card.TLabel", width=17).pack(side="left", padx=(0, 6))
     src_var = tk.StringVar(value=str(pf_cfg.get("source_dir") or ""))
     ttk.Entry(r_dir, textvariable=src_var).pack(side="left", fill="x", expand=True, padx=(0, 6))
 
     def browse_dir():
-        d = filedialog.askdirectory(initialdir=src_var.get() or str(Path.home()), title="選擇相片資料夾")
+        d = filedialog.askdirectory(initialdir=src_var.get() or str(Path.home()), title="Select Photo Folder")
         if d:
             src_var.set(d)
 
-    ttk.Button(r_dir, text="瀏覽...", style="Dark.TButton", command=browse_dir).pack(side="right")
+    ttk.Button(r_dir, text="Browse...", style="Dark.TButton", command=browse_dir).pack(side="right")
 
-    r_vid = ttk.Frame(c_gal, style="Card.TFrame")
-    r_vid.pack(fill="x", pady=4)
+    r_vid_chk = ttk.Frame(c_gal, style="Card.TFrame")
+    r_vid_chk.pack(fill="x", pady=(6, 2))
     inc_vid_var = tk.BooleanVar(value=bool(pf_cfg.get("include_videos", True)))
-    ttk.Checkbutton(r_vid, text="輪播包含動態影片 (.MOV / .MP4)", variable=inc_vid_var, style="Card.TCheckbutton").pack(side="left")
-    ttk.Label(r_vid, text="影片機率 (%)", style="Card.TLabel").pack(side="left", padx=(18, 6))
-    vid_prob_var = tk.StringVar(value=str(int(round(float(pf_cfg.get("video_probability", 0.18)) * 100))))
-    ttk.Entry(r_vid, textvariable=vid_prob_var, width=6).pack(side="left")
+    ttk.Checkbutton(
+        r_vid_chk,
+        text="Embed live video card inside collage (.MOV / .MP4 / Live Photos, max 1 across all monitors)",
+        variable=inc_vid_var,
+        style="Card.TCheckbutton",
+    ).pack(side="left")
+
+    r_vid_sl = ttk.Frame(c_gal, style="Card.TFrame")
+    r_vid_sl.pack(fill="x", pady=3)
+    ttk.Label(r_vid_sl, text="Video Chance", style="Card.TLabel", width=17).pack(side="left", padx=(0, 6))
+    vid_prob_var = tk.DoubleVar(value=round(max(0.0, min(100.0, float(pf_cfg.get("video_probability", 0.22)) * 100.0))))
+    vid_pct_var = tk.StringVar(value=f"{int(round(vid_prob_var.get()))}%")
+
+    def _on_vid_slide(_v=None):
+        vid_pct_var.set(f"{int(round(vid_prob_var.get()))}%")
+
+    ttk.Scale(
+        r_vid_sl, from_=0, to=100, orient="horizontal",
+        variable=vid_prob_var, style="Dark.Horizontal.TScale", command=_on_vid_slide,
+    ).pack(side="left", fill="x", expand=True, padx=(0, 10))
+    ttk.Label(r_vid_sl, textvariable=vid_pct_var, style="Pct.TLabel", width=6, anchor="e").pack(side="right")
+
+    r_boom_chk = ttk.Frame(c_gal, style="Card.TFrame")
+    r_boom_chk.pack(fill="x", pady=(4, 2))
+    boom_var = tk.BooleanVar(value=bool(pf_cfg.get("boomerang_enabled", True)))
+    ttk.Checkbutton(
+        r_boom_chk,
+        text="Boomerang ping-pong loop for short videos & Live Photos (IG-style)",
+        variable=boom_var,
+        style="Card.TCheckbutton",
+    ).pack(side="left")
+
+    r_boom_sl = ttk.Frame(c_gal, style="Card.TFrame")
+    r_boom_sl.pack(fill="x", pady=2)
+    ttk.Label(r_boom_sl, text="Boomerang Max", style="Card.TLabel", width=17).pack(side="left", padx=(0, 6))
+    boom_sec_var = tk.DoubleVar(value=max(1.0, min(15.0, float(pf_cfg.get("boomerang_max_seconds", 5.0)))))
+    boom_lbl_var = tk.StringVar(value=f"<= {boom_sec_var.get():.0f}s")
+
+    def _on_boom_slide(_v=None):
+        boom_lbl_var.set(f"<= {int(round(boom_sec_var.get()))}s")
+
+    ttk.Scale(
+        r_boom_sl, from_=1, to=15, orient="horizontal",
+        variable=boom_sec_var, style="Dark.Horizontal.TScale", command=_on_boom_slide,
+    ).pack(side="left", fill="x", expand=True, padx=(0, 10))
+    ttk.Label(r_boom_sl, textvariable=boom_lbl_var, style="Pct.TLabel", width=6, anchor="e").pack(side="right")
 
     r_glass = ttk.Frame(c_gal, style="Card.TFrame")
     r_glass.pack(fill="x", pady=3)
-    ttk.Label(r_glass, text="玻璃質感", style="Card.TLabel", width=14).pack(side="left")
+    ttk.Label(r_glass, text="Liquid Glass", style="Card.TLabel", width=17).pack(side="left", padx=(0, 6))
     glass_cur = str((settings.get("glass") or {}).get("style") or "regular")
     glass_var = tk.StringVar(value=GLASS_LABELS.get(glass_cur, GLASS_LABELS["regular"]))
     ttk.Combobox(r_glass, textvariable=glass_var, values=list(GLASS_LABELS.values()), state="readonly").pack(side="right", fill="x", expand=True)
 
     r_hdr = ttk.Frame(c_gal, style="Card.TFrame")
     r_hdr.pack(fill="x", pady=3)
-    ttk.Label(r_hdr, text="HDR 輸出", style="Card.TLabel", width=14).pack(side="left")
+    ttk.Label(r_hdr, text="HDR Output", style="Card.TLabel", width=17).pack(side="left", padx=(0, 6))
     hdr_cur = str(pf_cfg.get("hdr_output") or "auto").lower()
     hdr_var = tk.StringVar(value=HDR_LABELS.get(hdr_cur, HDR_LABELS["auto"]))
     ttk.Combobox(r_hdr, textvariable=hdr_var, values=list(HDR_LABELS.values()), state="readonly").pack(side="right", fill="x", expand=True)
 
     r_timing = ttk.Frame(c_gal, style="Card.TFrame")
     r_timing.pack(fill="x", pady=3)
-    ttk.Label(r_timing, text="換組間隔 (秒)", style="Card.TLabel", width=14).pack(side="left")
+    ttk.Label(r_timing, text="Rotate Interval (s)", style="Card.TLabel", width=17).pack(side="left", padx=(0, 6))
     interval_var = tk.StringVar(value=str(int(pf_cfg.get("interval_seconds", 300))))
     ttk.Entry(r_timing, textvariable=interval_var, width=8).pack(side="left", padx=(0, 18))
-    ttk.Label(r_timing, text="轉場時間 (ms)", style="Card.TLabel").pack(side="left", padx=(0, 8))
+    ttk.Label(r_timing, text="Crossfade (ms)", style="Card.TLabel").pack(side="left", padx=(0, 8))
     fade_var = tk.StringVar(value=str(int(pf_cfg.get("crossfade_ms", 1400))))
     ttk.Entry(r_timing, textvariable=fade_var, width=8).pack(side="left")
 
-    # --- Card 3: Taskbar ---
-    c_tb = make_card("底部 Windows 11 工作列外觀")
+    # --- Card 3: Collage Card Count Distribution (1-6 Cards, Auto-Normalized Sliders!) ---
+    c_cnt = make_card("Collage Card Count Weights (1-6 Cards · Auto-Normalized to 100%)")
+    ttk.Label(
+        c_cnt,
+        text="Adjust relative weights freely — percentages always auto-normalize to 100%. Set to 0 to disable a layout.",
+        style="Muted.TLabel",
+    ).pack(anchor="w", pady=(0, 6))
+
+    init_weights = pf.normalize_count_weights(pf_cfg.get("count_weights"))
+    weight_vars: list[tk.DoubleVar] = []
+    pct_vars: list[tk.StringVar] = []
+
+    def _refresh_weight_pcts(_val=None):
+        raw = [v.get() for v in weight_vars]
+        pcts = normalize_percentages(raw)
+        for pv, p in zip(pct_vars, pcts):
+            pv.set(f"{p:4.1f}%" if 0.0 < p < 10.0 else f"{round(p):3d}%")
+
+    for idx in range(6):
+        r_w = ttk.Frame(c_cnt, style="Card.TFrame")
+        r_w.pack(fill="x", pady=2)
+        label_txt = "1 Card" if idx == 0 else f"{idx + 1} Cards"
+        ttk.Label(r_w, text=label_txt, style="Card.TLabel", width=10).pack(side="left")
+        wv = tk.DoubleVar(value=float(init_weights[idx]))
+        pv = tk.StringVar(value="0%")
+        weight_vars.append(wv)
+        pct_vars.append(pv)
+        ttk.Scale(
+            r_w, from_=0, to=100, orient="horizontal",
+            variable=wv, style="Dark.Horizontal.TScale", command=_refresh_weight_pcts,
+        ).pack(side="left", fill="x", expand=True, padx=(0, 10))
+        ttk.Label(r_w, textvariable=pv, style="Pct.TLabel", width=7, anchor="e").pack(side="right")
+
+    _refresh_weight_pcts()
+
+    r_presets = ttk.Frame(c_cnt, style="Card.TFrame")
+    r_presets.pack(fill="x", pady=(6, 0))
+    ttk.Label(r_presets, text="Presets:", style="Muted.TLabel").pack(side="left", padx=(0, 8))
+
+    def _apply_preset(vals: list[int]):
+        for wv, v in zip(weight_vars, vals):
+            wv.set(float(v))
+        _refresh_weight_pcts()
+
+    for pname, pvals in COUNT_PRESETS.items():
+        ttk.Button(r_presets, text=pname, style="Dark.TButton", command=lambda pv=pvals: _apply_preset(pv)).pack(side="left", padx=(0, 6))
+
+    # --- Card 4: Taskbar ---
+    c_tb = make_card("Windows 11 Taskbar Appearance")
     r_tb = ttk.Frame(c_tb, style="Card.TFrame")
     r_tb.pack(fill="x", pady=2)
-    ttk.Label(r_tb, text="工作列樣式", style="Card.TLabel", width=14).pack(side="left")
+    ttk.Label(r_tb, text="Taskbar Style", style="Card.TLabel", width=17).pack(side="left", padx=(0, 6))
     tb_cur = str((settings.get("taskbar") or {}).get("style") or "default")
     tb_var = tk.StringVar(value=TASKBAR_LABELS.get(tb_cur, TASKBAR_LABELS["default"]))
     ttk.Combobox(r_tb, textvariable=tb_var, values=list(TASKBAR_LABELS.values()), state="readonly").pack(side="right", fill="x", expand=True)
 
-    # --- Card 4: System, CPU Temp & Startup ---
-    c_sys = make_card("系統監控與開機自動啟動")
+    # --- Card 5: System Telemetry & Startup ---
+    c_sys = make_card("Telemetry & Startup")
     autostart_var = tk.BooleanVar(value=is_autostart_enabled())
-    ttk.Checkbutton(c_sys, text="開機登入 Windows 時自動啟動 LuminaDesk（HKCU Run）", variable=autostart_var, style="Card.TCheckbutton").pack(anchor="w", pady=2)
+    ttk.Checkbutton(c_sys, text="Launch LuminaDesk automatically on Windows sign-in (HKCU Run)", variable=autostart_var, style="Card.TCheckbutton").pack(anchor="w", pady=2)
 
     r_cpu = ttk.Frame(c_sys, style="Card.TFrame")
     r_cpu.pack(fill="x", pady=4)
-    ttk.Label(r_cpu, text="CPU 副指標", style="Card.TLabel", width=14).pack(side="left")
+    ttk.Label(r_cpu, text="CPU Secondary", style="Card.TLabel", width=17).pack(side="left", padx=(0, 6))
     fb_cur = str((settings.get("temperature") or {}).get("fallback_metric") or "clock")
     temp_fb_var = tk.StringVar(value=TEMP_FALLBACK_LABELS.get(fb_cur, TEMP_FALLBACK_LABELS["clock"]))
     ttk.Combobox(r_cpu, textvariable=temp_fb_var, values=list(TEMP_FALLBACK_LABELS.values()), state="readonly").pack(side="right", fill="x", expand=True)
@@ -319,8 +435,8 @@ def open_settings_window(root_dir: Path = ROOT, auto_close_ms: int = 0) -> None:
     r_toggles.pack(fill="x", pady=2)
     wx_var = tk.BooleanVar(value=bool((settings.get("weather") or {}).get("enabled", True)))
     mu_var = tk.BooleanVar(value=bool((settings.get("music") or {}).get("enabled", True)))
-    ttk.Checkbutton(r_toggles, text="顯示天氣與空氣品質", variable=wx_var, style="Card.TCheckbutton").pack(side="left", padx=(0, 18))
-    ttk.Checkbutton(r_toggles, text="顯示系統音樂 (SMTC)", variable=mu_var, style="Card.TCheckbutton").pack(side="left")
+    ttk.Checkbutton(r_toggles, text="Show Weather & Air Quality", variable=wx_var, style="Card.TCheckbutton").pack(side="left", padx=(0, 18))
+    ttk.Checkbutton(r_toggles, text="Show Now Playing Music (SMTC)", variable=mu_var, style="Card.TCheckbutton").pack(side="left")
 
     # ---- Footer Actions ----
     def open_log():
@@ -335,10 +451,17 @@ def open_settings_window(root_dir: Path = ROOT, auto_close_ms: int = 0) -> None:
         try:
             iv = max(15, min(7200, int(interval_var.get().strip())))
             fm = max(300, min(4000, int(fade_var.get().strip())))
-            vp = max(0, min(100, int(vid_prob_var.get().strip()))) / 100.0
         except ValueError:
-            messagebox.showerror("格式錯誤", "換組間隔、轉場時間與影片機率必須為整數數字。")
+            messagebox.showerror("Invalid Input", "Rotate Interval and Crossfade must be integer numbers.")
             return
+
+        raw_w = [round(v.get(), 1) for v in weight_vars]
+        if sum(raw_w) <= 0.0:
+            status_lbl.configure(fg=WARN)
+            status_var.set("At least one card count slider (1-6 Cards) must be greater than 0.")
+            return
+
+        vp = round(max(0.0, min(100.0, vid_prob_var.get())) / 100.0, 2)
 
         new_s = json.loads(json.dumps(settings))
         mons_cfg = new_s.setdefault("monitors", {})
@@ -351,7 +474,10 @@ def open_settings_window(root_dir: Path = ROOT, auto_close_ms: int = 0) -> None:
         pf_out["interval_seconds"] = iv
         pf_out["crossfade_ms"] = fm
         pf_out["include_videos"] = bool(inc_vid_var.get())
-        pf_out["video_probability"] = round(vp, 2)
+        pf_out["video_probability"] = vp
+        pf_out["boomerang_enabled"] = bool(boom_var.get())
+        pf_out["boomerang_max_seconds"] = float(int(round(max(1.0, min(15.0, boom_sec_var.get())))))
+        pf_out["count_weights"] = raw_w
         pf_out["hdr_output"] = LABEL_TO_HDR.get(hdr_var.get(), "auto")
 
         new_s.setdefault("glass", {})["style"] = LABEL_TO_GLASS.get(glass_var.get(), "regular")
@@ -365,20 +491,20 @@ def open_settings_window(root_dir: Path = ROOT, auto_close_ms: int = 0) -> None:
         try:
             set_autostart(bool(autostart_var.get()), root_dir)
         except OSError as err:
-            messagebox.showwarning("自啟動設定提醒", f"無法寫入開機自啟動登錄檔：{err}")
+            messagebox.showwarning("Startup Warning", f"Could not update HKCU Run registry key: {err}")
 
         # Trigger live hot-reload in running LuminaDesk!
         pf.send_control(cache, "reload")
         col.atomic_write(cache / "reload.req", f"{os.getpid()}\n")
         status_lbl.configure(fg=SUCCESS)
-        status_var.set("✓ 已儲存並即時熱更新至 LuminaDesk！")
+        status_var.set("Saved and hot-reloaded into LuminaDesk.")
         if close_after:
             win.destroy()
 
-    ttk.Button(btn_bar, text="開啟執行日誌", style="Dark.TButton", command=open_log).pack(side="left")
-    ttk.Button(btn_bar, text="關閉", style="Dark.TButton", command=win.destroy).pack(side="right", padx=(8, 0))
-    ttk.Button(btn_bar, text="確定並關閉", style="Dark.TButton", command=lambda: apply_settings(True)).pack(side="right", padx=(8, 0))
-    ttk.Button(btn_bar, text="套用並儲存", style="Accent.TButton", command=lambda: apply_settings(False)).pack(side="right")
+    ttk.Button(btn_bar, text="Open Log", style="Dark.TButton", command=open_log).pack(side="left")
+    ttk.Button(btn_bar, text="Close", style="Dark.TButton", command=win.destroy).pack(side="right", padx=(8, 0))
+    ttk.Button(btn_bar, text="OK", style="Dark.TButton", command=lambda: apply_settings(True)).pack(side="right", padx=(8, 0))
+    ttk.Button(btn_bar, text="Apply & Save", style="Accent.TButton", command=lambda: apply_settings(False)).pack(side="right")
 
     if auto_close_ms > 0:
         win.after(auto_close_ms, win.destroy)

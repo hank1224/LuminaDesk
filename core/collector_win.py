@@ -91,6 +91,7 @@ def command(args: list[str], timeout: float = 2.0, strip: bool = True) -> str:
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         p = subprocess.run(
             args,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -326,6 +327,24 @@ _IF_TYPE_SOFTWARE_LOOPBACK = 24
 _IF_TYPE_TUNNEL = 131
 
 
+def _normalize_interface_name(name: str) -> str:
+    s = (name or "").strip()
+    if not s:
+        return "--"
+    replacements = (
+        ("乙太網路", "Ethernet"),
+        ("區域連線", "LAN"),
+        ("無線網路", "Wi-Fi"),
+        ("藍牙網路連線", "Bluetooth"),
+    )
+    for zh, en in replacements:
+        if zh in s:
+            s = s.replace(zh, en)
+    if any(ord(c) > 127 for c in s):
+        s = re.sub(r"[^\x20-\x7E]+", "", s).strip() or "Network"
+    return s
+
+
 class Network:
     def __init__(self, preferred: str = "auto"):
         self.preferred = (preferred or "auto").strip()
@@ -389,7 +408,7 @@ class Network:
             self._prev_if = None
             return dict(interface=self.preferred or "--", up=False, rx=None, tx=None)
 
-        name = chosen["alias"] or chosen["desc"] or "--"
+        name = _normalize_interface_name(chosen["alias"] or chosen["desc"] or "--")
         if not chosen["up"]:
             self._prev_if = name
             self._prev_rx = None
@@ -777,6 +796,187 @@ WEATHER_CODES = {
     95: "Thunderstorm", 96: "Thunderstorm with hail", 99: "Heavy thunderstorm with hail",
 }
 
+# Official Taiwan CWA Wx WeatherCode (01-42) -> concise English
+CWA_WX_CODE_EN = {
+    "01": "Clear",
+    "02": "Mostly Clear",
+    "03": "Partly Clear",
+    "04": "Partly Cloudy",
+    "05": "Mostly Cloudy",
+    "06": "Mostly Cloudy",
+    "07": "Cloudy",
+    "08": "Partly Cloudy, Brief Rain",
+    "09": "Mostly Cloudy, Brief Rain",
+    "10": "Cloudy, Brief Rain",
+    "11": "Rain",
+    "12": "Cloudy, Rain",
+    "13": "Partly Cloudy, Brief Rain",
+    "14": "Cloudy, Rain",
+    "15": "Partly Cloudy, Thundershowers",
+    "16": "Mostly Cloudy, Thundershowers",
+    "17": "Cloudy, Thundershowers",
+    "18": "Thundershowers",
+    "19": "Clear, Brief Showers",
+    "20": "Partly Cloudy, Brief Showers",
+    "21": "Clear, Thundershowers",
+    "22": "Partly Cloudy, Thundershowers",
+    "23": "Rain and Snow",
+    "24": "Clear, Fog",
+    "25": "Mostly Clear, Fog",
+    "26": "Partly Clear, Fog",
+    "27": "Partly Cloudy, Fog",
+    "28": "Cloudy, Fog",
+    "29": "Partly Cloudy, Brief Rain",
+    "30": "Cloudy, Brief Rain",
+    "31": "Partly Cloudy, Fog & Rain",
+    "32": "Cloudy, Fog & Rain",
+    "33": "Partly Cloudy, Thundershowers",
+    "34": "Cloudy, Thundershowers",
+    "35": "Partly Cloudy, Fog & Thunder",
+    "36": "Cloudy, Fog & Thunder",
+    "37": "Fog, Rain",
+    "38": "Fog, Brief Rain",
+    "39": "Fog, Rain",
+    "41": "Fog, Thundershowers",
+    "42": "Snow",
+}
+
+CWA_EXACT_EN = {
+    "晴": "Clear",
+    "晴天": "Clear",
+    "晴時多雲": "Mostly Clear",
+    "多雲時晴": "Partly Clear",
+    "多雲": "Partly Cloudy",
+    "多雲時陰": "Mostly Cloudy",
+    "陰時多雲": "Mostly Cloudy",
+    "陰": "Cloudy",
+    "陰天": "Cloudy",
+    "晴有霧": "Clear, Fog",
+    "晴有靄": "Clear, Mist",
+    "晴有霾": "Clear, Haze",
+    "晴有陣雨": "Clear, Showers",
+    "多雲有霧": "Partly Cloudy, Fog",
+    "多雲有靄": "Partly Cloudy, Mist",
+    "多雲有霾": "Partly Cloudy, Haze",
+    "多雲有雨": "Partly Cloudy, Rain",
+    "多雲有陣雨": "Partly Cloudy, Showers",
+    "多雲短暫雨": "Partly Cloudy, Brief Rain",
+    "多雲短暫陣雨": "Partly Cloudy, Brief Showers",
+    "多雲有雷雨": "Partly Cloudy, Thunderstorm",
+    "多雲有雷陣雨": "Partly Cloudy, Thundershowers",
+    "多雲陣雨或雷雨": "Partly Cloudy, Thundershowers",
+    "陰有霧": "Cloudy, Fog",
+    "陰有靄": "Cloudy, Mist",
+    "陰有霾": "Cloudy, Haze",
+    "陰有雨": "Cloudy, Rain",
+    "陰雨": "Cloudy, Rain",
+    "陰短暫雨": "Cloudy, Brief Rain",
+    "陰有短暫雨": "Cloudy, Brief Rain",
+    "陰有陣雨": "Cloudy, Showers",
+    "陰有大雨": "Cloudy, Heavy Rain",
+    "陰有豪雨": "Cloudy, Torrential Rain",
+    "陰有毛毛雨": "Cloudy, Drizzle",
+    "陰有雷雨": "Cloudy, Thunderstorm",
+    "陰有雷陣雨": "Cloudy, Thundershowers",
+    "雨": "Rain",
+    "有雨": "Rain",
+    "雨天": "Rain",
+    "陣雨": "Showers",
+    "大雨": "Heavy Rain",
+    "豪雨": "Torrential Rain",
+    "毛毛雨": "Drizzle",
+    "雷雨": "Thunderstorm",
+    "雷陣雨": "Thundershowers",
+    "霧": "Fog",
+    "靄": "Mist",
+    "霾": "Haze",
+    "雪": "Snow",
+}
+
+_CWA_SKY_PREFIXES = (
+    ("晴時多雲", "Mostly Clear"),
+    ("多雲時晴", "Partly Clear"),
+    ("多雲時陰", "Mostly Cloudy"),
+    ("陰時多雲", "Mostly Cloudy"),
+    ("晴", "Clear"),
+    ("多雲", "Partly Cloudy"),
+    ("陰", "Cloudy"),
+)
+
+_CWA_PHENOMENA = (
+    ("大雷雨", "Heavy Thunderstorm"),
+    ("雷陣雨", "Thundershowers"),
+    ("雷雨", "Thunderstorm"),
+    ("大豪雨", "Torrential Rain"),
+    ("豪雨", "Torrential Rain"),
+    ("大雨", "Heavy Rain"),
+    ("毛毛雨", "Drizzle"),
+    ("短暫陣雨", "Brief Showers"),
+    ("短暫雨", "Brief Rain"),
+    ("陣雨雪", "Rain & Snow"),
+    ("雨雪", "Rain & Snow"),
+    ("陣雨", "Showers"),
+    ("雨", "Rain"),
+    ("冰雹", "Hail"),
+    ("雪", "Snow"),
+    ("霧", "Fog"),
+    ("靄", "Mist"),
+    ("霾", "Haze"),
+    ("強陣風", "Gusty Wind"),
+    ("閃電", "Lightning"),
+    ("雷聲", "Thunder"),
+)
+
+
+def _is_ascii_text(text: str) -> bool:
+    return bool(text) and all(32 <= ord(ch) <= 126 for ch in text)
+
+
+def translate_cwa_weather(raw_zh: str, wx_code: str | None = None, om_fallback: str = "") -> str:
+    """Translate Taiwan CWA Chinese weather observation/forecast text into clean English."""
+    s = clean_text(raw_zh or "", limit=128).replace("　", " ").strip()
+    if s in ("-99", "-998", "--"):
+        s = ""
+    if s and _is_ascii_text(s):
+        return s
+
+    if s in CWA_EXACT_EN:
+        return CWA_EXACT_EN[s]
+
+    if s:
+        sky = ""
+        rest = s
+        for zh_sky, en_sky in _CWA_SKY_PREFIXES:
+            if rest.startswith(zh_sky):
+                sky = en_sky
+                rest = rest[len(zh_sky):]
+                break
+        phenoms: list[str] = []
+        scan = rest
+        for zh_p, en_p in _CWA_PHENOMENA:
+            if zh_p in scan:
+                if en_p not in phenoms:
+                    phenoms.append(en_p)
+                scan = scan.replace(zh_p, "")
+        if sky and phenoms:
+            return f"{sky}, {' & '.join(phenoms[:2])}"
+        if sky and not any(ord(c) > 127 for c in scan.replace("天", "").replace("有", "").strip()):
+            return sky
+        if phenoms:
+            return " & ".join(phenoms[:2])
+        if sky:
+            return sky
+
+    if wx_code:
+        code_norm = str(wx_code).strip().zfill(2)
+        if code_norm in CWA_WX_CODE_EN:
+            return CWA_WX_CODE_EN[code_norm]
+
+    fb = clean_text(om_fallback or "", limit=64)
+    if fb and _is_ascii_text(fb):
+        return fb
+    return "Fair"
+
 
 def wind_direction(value) -> str:
     angle = number(value)
@@ -907,6 +1107,8 @@ def _fetch_cwa_weather(keys: dict) -> dict | None:
 
     feels = temp
     rain_prob = None
+    wx_code = ""
+    wx_fc_desc = ""
     try:
         fc_url = "https://opendata.cwa.gov.tw/api/v1/rest/datastore/F-D0047-061?" + urllib.parse.urlencode({
             "Authorization": cwa_key, "LocationName": town_name,
@@ -930,12 +1132,16 @@ def _fetch_cwa_weather(keys: dict) -> dict | None:
                     ap = _cwa_float(ev.get("ApparentTemperature"))
                     if ap is not None:
                         feels = ap
+                elif ename == "天氣現象":
+                    wx_code = clean_text(str(ev.get("WeatherCode") or ""), limit=8)
+                    wx_fc_desc = clean_text(str(ev.get("Weather") or ""), limit=64)
     except Exception:
         pass
 
     if temp is None or hum is None:
         raise ValueError("CWA observation missing temp/humidity")
 
+    en_desc = translate_cwa_weather(desc or wx_fc_desc, wx_code=wx_code, om_fallback="")
     return dict(
         temperature=temp,
         feels=feels if feels is not None else temp,
@@ -943,12 +1149,13 @@ def _fetch_cwa_weather(keys: dict) -> dict | None:
         rain=rain_mm if rain_mm is not None else 0.0,
         wind=round(wind_ms * 3.6, 1) if wind_ms is not None else 0.0,
         direction=wind_direction(wind_dir if wind_dir is not None else 0.0),
-        description=desc or "Unknown",
+        description=en_desc,
+        cwa_wx_code=wx_code,
         uv_index=uv,
         rain_prob=rain_prob,
         fetched_at=time.time(),
         observed_at=obs_time,
-        source=f"CWA {auto_station}/{town_name}",
+        source="CWA Local",
     )
 
 
@@ -1011,6 +1218,12 @@ def fetch_weather(root: Path, w_cfg: dict, cache: Path, previous: dict | None) -
                 weather["uv_index"] = om.get("uv_index")
             if weather.get("rain_prob") is None:
                 weather["rain_prob"] = om.get("rain_prob")
+            if not _is_ascii_text(str(weather.get("description") or "")) or weather.get("description") in ("Fair", "Unknown"):
+                weather["description"] = translate_cwa_weather(
+                    str(weather.get("description") or ""),
+                    wx_code=weather.get("cwa_wx_code"),
+                    om_fallback=str(om.get("description") or ""),
+                )
     except Exception:
         if weather is None:
             return previous
@@ -1056,7 +1269,13 @@ def valid_weather_cache(value) -> dict | None:
     for k in ("temperature", "feels", "humidity", "rain", "wind", "fetched_at"):
         if number(value.get(k)) is None:
             return None
-    return value if isinstance(value.get("description"), str) else None
+    desc = value.get("description")
+    if not isinstance(desc, str):
+        return None
+    if not _is_ascii_text(desc):
+        value = dict(value)
+        value["description"] = translate_cwa_weather(desc, wx_code=value.get("cwa_wx_code"))
+    return value
 
 
 def date_labels() -> dict:
