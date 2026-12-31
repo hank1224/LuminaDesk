@@ -1,6 +1,9 @@
-# LuminaDesk — Windows 11 平台指南
+# LuminaDesk — Windows 11 技術與建置指南
 
-Windows 11 版本已完成實作並於 **Windows 11 Pro 26H2 (Build 26300)** 雙螢幕混搭環境（主螢幕 2560×1440 240Hz HDR + 副螢幕 1920×1080 60Hz SDR）實機驗證。
+> **這份文件給開發者／自建者看**：記錄 Windows 11 原生殼的底層實作、腳本與除錯資訊。  
+> 使用體驗、優缺點與前置提醒請見 [docs/platform-windows.md](../../docs/platform-windows.md)。
+
+驗證環境：**Windows 11 Pro 26H2 (Build 26300)** 雙螢幕混搭（2560×1440 240Hz HDR + 1920×1080 60Hz SDR）。
 
 ## 技術亮點
 
@@ -8,6 +11,10 @@ Windows 11 版本已完成實作並於 **Windows 11 Pro 26H2 (Build 26300)** 雙
 - **Win11 24H2 / 26H2 `Progman` Z-Order 保護**：每個螢幕視窗皆建立為 `Progman` 的 `WS_CHILD` 並設定 `WS_EX_TRANSPARENT`、`WM_NCHITTEST -> HTTRANSPARENT` 與 DirectComposition `topmost=False`，固定排列於 `SHELLDLL_DefView` 下方、`WorkerW` 上方，完整保留桌面圖示與右鍵選單。
 - **零外部依賴影片播放**：直接透過微軟內建 `IMFSourceReader`（NV12 硬解）播放 `.MOV`/`.MP4`/`.M4V`；若系統有 `ffmpeg` 則自動優先採用以獲得 10-bit HLG/Dolby Vision HDR 色調映射。
 - **CPU 溫度安全讀取**：優先讀取微軟 WHQL 簽章 **PawnIO** 橋接（`assets/pawnio/AMDFamily17.bin`，免 UAC、無 12 小時限制、不觸發 Riot Vanguard），未安裝驅動時自動以 Windows 原生 `CallNtPowerInformation` 顯示 CPU 即時時脈（GHz）。
+
+## 前置作業（iCloud for Windows）
+
+- 在 **iCloud for Windows** 開啟 Photos 同步後，**請右鍵該 Photos 資料夾 → 勾選「永遠保留在此裝置上（Always keep on this device）」**，確保照片與影片都是實際下載好的本機檔案，而不是雲端佔位連結（Files On-Demand）。
 
 ## 常用腳本
 

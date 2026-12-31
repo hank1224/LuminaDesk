@@ -9,7 +9,7 @@ LuminaDesk 的核心設計原則是 **「演算法共核（Shared Core）＋ 各
 ```mermaid
 flowchart TB
     subgraph Core["Shared Core（跨平台演算法與資料契約）"]
-        C1["MediaLibrary & 1–5 張雜誌拼貼求解 + 64-bit dHash"]
+        C1["MediaLibrary & 1–6 張雜誌拼貼求解 + 64-bit dHash"]
         C2["空間漸層控制點（Spatial RBF Anchors）+ Material You WCAG AA"]
         C3["EXIF / 反地理編碼快取 / 氣象 (Open-Meteo, CWA, MOENV) / 警戒遲滯"]
         C4["Canonical Contract: state.json + frame_<monitor>.json + ctrl/"]
@@ -23,12 +23,12 @@ flowchart TB
         W5["PDH + nvml.dll + PawnIO (WHQL) + WinRT SMTC (UTF-8 Base64)"]
     end
 
-    subgraph Mac["macOS 15+ Native Shell（規劃中）"]
-        M1["AppKit NSWindow (.desktopWindow + 1)\n多螢幕獨立綁定 + 空白處點擊穿透"]
-        M2["CAMetalLayer (rgba16Float EDR)\nCoreImage .expandToHDR 原生解 HEIC Gain Map"]
-        M3["Metal Shader: 移植自 luminadesk.hlsl\n完全一致的 Liquid Glass 與空間漸層公式"]
-        M4["AVPlayerLayer (VideoToolbox HDR 硬解 + 原生圓角)"]
-        M5["Darwin Host API + IOReport (免 sudo) + PhotoKit + AppleScript"]
+    subgraph Mac["macOS 14+ / 26+ Native Shell（已完成）"]
+        M1["底層視覺 NSWindow (.desktopWindow + 1)\n＋ 互動卡片 .nonactivatingPanel (.desktopIconWindow + 1)"]
+        M2["NSImageView EDR (.high / .constrainedHigh)\nImageIO kCGImageSourceDecodeToHDR 原生解 Gain Map"]
+        M3["原生 NSGlassEffectView (.clear / .regular + effectIsInteractive)\n＋ Metal 16-bit Spatial RBF 漸層（可選 Metal 玻璃）"]
+        M4["AVPlayerLayer + AVPlayerLooper（本地循環／串流單播＋Replay）"]
+        M5["零依賴 Darwin + IOHIDEventSystemClient (PMU tdie °C)\nAppleSmartBattery (W) + 記憶體壓力/Swap + PhotoKit + AppleScript"]
     end
 
     subgraph Lin["Linux Native Shell（規劃中）"]
@@ -50,7 +50,7 @@ flowchart TB
 
 所有原生 GPU 渲染殼只需要讀取本機快取目錄中的兩類原子寫入 JSON 檔，即可無縫共用同一個核心後端：
 
-### 2.1 `state.json`（1Hz 系統與氣象遙測）
+### 2.1 `state.json`（系統與氣象遙測；macOS 為保護 SSD 寫入降頻至 60s 落盤）
 ```json
 {
   "updated_at": 1798682935.7,
@@ -63,6 +63,7 @@ flowchart TB
   "weather": { "temperature": 21.5, "feels": 20.8, "humidity": 68.0, "aqi": 42.0, "pm25": 14.5 }
 }
 ```
+> macOS 額外輸出向下相容的選配欄位：`ram.pressure_level`、`ram.swap_used`、`ram.swap_total`、`temperature.p_core_count`、`temperature.e_core_count`、`temperature.system_power_w`、`battery`（`present`、`percent`、`charging`、`external_power`、`health_percent`、`cycle_count`、`system_watts`）與 `telemetry_source`（`native_iohid`）。
 
 ### 2.2 `frame_<monitor>.json`（每顆螢幕獨立的拼貼、漸層控制點與主題）
 - `layout_mode`: `"hud_and_gallery"`（左側 480×944 HUD + 右側拼貼）或 `"gallery_only"`（`hud_rect = [0, 0, 0, 0]`、`scrim_max_alpha = 0.0` 全幅無留白）。
@@ -90,5 +91,5 @@ flowchart TB
 ## 4. 演進路線
 
 1. **Phase 1（已完成）**：Python 共核 + Windows 11 原生 D3D11/DirectComposition 殼（100% 官方簽章、免編譯、過 Smart App Control）。
-2. **Phase 2（進行中）**：建立 macOS Swift 6 / Metal 原生殼，將 `luminadesk.hlsl` 一對一移植為 `luminadesk.metal`。
+2. **Phase 2（已完成）**：macOS Swift 6 / Metal / `NSGlassEffectView` 原生殼（直讀 PhotoKit iCloud、零依賴 `IOHID` + `AppleSmartBattery` 遙測、全英文設定介面）。
 3. **Phase 3（規劃中）**：補齊 Linux Wayland Layer-Shell + OpenGL/Vulkan 原生殼，並可視需要將共核抽象為獨立套件或 Rust `UniFFI` crate。

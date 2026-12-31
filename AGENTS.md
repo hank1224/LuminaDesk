@@ -58,6 +58,7 @@ Required packages (`requirements.txt`): `pillow`, `pillow-heif`, `pytest`.
    - `D:\Pictures\iCloud Photos\Photos`
    - `D:\Photos\iCloud Photos\Photos`
    - `$env:USERPROFILE\Pictures`
+   - **Important prerequisite**: Remind the user to right-click the **iCloud Photos** folder in Explorer and enable **"Always keep on this device" (永遠保留在此裝置上)** so synced items are real local files rather than cloud-only placeholder stubs.
 3. Ask the user concisely to confirm:
    - Which photo/iCloud folder path to use (or keep built-in `assets/demo/photos` for a quick test).
    - Multi-monitor layout preference (`DISPLAY1`: `hud_and_gallery`, `DISPLAY2`: `gallery_only` with zero HUD/zero whitespace, or `off`; independent vs synced groups).
@@ -116,3 +117,41 @@ When implementing the **macOS** (`platforms/macos/`) or **Linux** (`platforms/li
 - **Strictly adhere to [docs/hdr-sdr-spec.md](docs/hdr-sdr-spec.md)** — never change HDR→SDR tonemapping parameters (`npl=130, hable, desat=0, iec61966-2-1, m=gbr:r=pc`), duplicate filter strings across files, or relax the output-aware `HDR` badge contract without updating the spec and passing `test_hdr_video_sdr_tonemap_baseline_and_parity`.
 - Preserve the exact JSON contracts in [docs/architecture.md](docs/architecture.md) (`state.json` and `frame_<monitor>.json`).
 - Port `assets/shaders/luminadesk.hlsl` faithfully to Metal (`luminadesk.metal`) or GLSL so Apple Liquid Glass refraction, WCAG AA tint floors, linear-light card dimming, and spatial RBF gradients remain visually identical across all three platforms.
+
+---
+
+## 5. Step-by-Step macOS Setup & Operations Procedure (Apple Silicon)
+
+### Step 1 — Verify Command Line Tools (No Full Xcode Required)
+```bash
+git clone https://github.com/hank1224/LuminaDesk.git
+cd LuminaDesk
+swift --version
+```
+If `swift` is missing, prompt the user to run `xcode-select --install`.
+
+### Step 2 — Run Automated Build, Tests & Metal Verification
+```bash
+bash platforms/macos/scripts/verify_macos.sh
+```
+**Pass criteria**:
+- All Swift Testing unit tests pass (`13/13`, `0` failures).
+- Release bundle `platforms/macos/build/LuminaDesk.app` builds and ad-hoc signs cleanly.
+- All 9 Metal pipeline states compile, 3-mood offscreen verification passes, and `EDR Orientation Check: PASS`.
+
+### Step 3 — Launch & Grant Photos Permission
+```bash
+open platforms/macos/build/LuminaDesk.app
+```
+- Optional flags: `--demo` (built-in 9 demo photos, no TCC prompt), `--open-settings` (opens dark Settings window immediately).
+- **TCC Note**: Rebuilding with ad-hoc signing changes the app's CDHash, so macOS will ask for **Photos** access once again via **Settings… → `Grant Photos Access`**.
+- Optional Taiwan weather stations: copy `config/api_keys.example.json` to `config/api_keys.json` (gitignored) and let the user fill in `cwa_api_key`, `moenv_api_key`, and station names locally; otherwise Open-Meteo works automatically with zero keys.
+
+### Step 4 — macOS Troubleshooting Cheat Sheet
+
+| Symptom | Diagnostic File / Check | Fix |
+| :--- | :--- | :--- |
+| App falls back to 9 demo photos | `~/Library/Caches/LuminaDesk/cache/luminadesk.log` | Ad-hoc rebuild reset CDHash; click `Settings… → Grant Photos Access` once. |
+| External HDR monitor dims next to video | `frame_DISPLAY*.json` + `NativeMediaWallView.swift` | Ensure multi-card frames use `.constrainedHigh` (`.high` only when `totalCards == 1`), `contentContainer.alphaValue = 1.0`, and finished `AVPlayerLayer` is removed from superlayer. |
+| Video stops on poster with `Replay Video` | `btn_audio` HUD button | Intentional for iCloud-only streaming clips (plays 1× then returns to poster to avoid wasting bandwidth); local videos loop seamlessly. |
+| High idle CPU in telemetry | `sample` on `LuminaDesk` | Confirm `IOHIDThermalReader` caches up to 4 `PMU tdie` sensors and throttles sampling to every 3 seconds with balanced CF ownership. |
