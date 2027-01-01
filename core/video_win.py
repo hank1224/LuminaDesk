@@ -923,9 +923,10 @@ class AsyncVideoPlayer:
         self._stop.set()
         with self._cond:
             self._cond.notify_all()
-        if self._proc and self._proc.poll() is None:
+        proc = self._proc
+        if proc is not None and proc.poll() is None:
             try:
-                self._proc.terminate()
+                proc.terminate()
             except OSError:
                 pass
 

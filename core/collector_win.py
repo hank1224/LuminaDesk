@@ -37,6 +37,7 @@ from color_spec import (  # noqa: E402
     CWA_EXACT_EN,
     CWA_WX_CODE_EN,
     WEATHER_CODES,
+    _is_ascii_text,
     clean_text,
     normalize_interface_name as _normalize_interface_name,
     number,
