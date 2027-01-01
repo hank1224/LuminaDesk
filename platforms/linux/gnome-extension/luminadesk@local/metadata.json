@@ -1,0 +1,8 @@
+{
+  "uuid": "luminadesk@local",
+  "name": "LuminaDesk Native Wayland Wall",
+  "description": "Multi-monitor native 16-bit HDR photo wall, embedded live video collage, GPU GLSL Spatial RBF & Apple Liquid Glass HUD for GNOME Shell.",
+  "shell-version": ["46", "47", "48", "49", "50"],
+  "session-modes": ["user", "unlock-dialog"],
+  "version": 4
+}

@@ -155,3 +155,58 @@ open platforms/macos/build/LuminaDesk.app
 | External HDR monitor dims next to video | `frame_DISPLAY*.json` + `NativeMediaWallView.swift` | Ensure multi-card frames use `.constrainedHigh` (`.high` only when `totalCards == 1`), `contentContainer.alphaValue = 1.0`, and finished `AVPlayerLayer` is removed from superlayer. |
 | Video stops on poster with `Replay Video` | `btn_audio` HUD button | Intentional for iCloud-only streaming clips (plays 1× then returns to poster to avoid wasting bandwidth); local videos loop seamlessly. |
 | High idle CPU in telemetry | `sample` on `LuminaDesk` | Confirm `IOHIDThermalReader` caches up to 4 `PMU tdie` sensors and throttles sampling to every 3 seconds with balanced CF ownership. |
+
+---
+
+## 6. Step-by-Step Linux Setup & Operations Procedure (Ubuntu / GNOME Shell 46–50 Wayland)
+
+### Step 1 — Verify System Packages (Zero pip runtime deps required)
+```bash
+git clone https://github.com/hank1224/LuminaDesk.git
+cd LuminaDesk
+python3 -c "import PIL, gi; gi.require_version('Gtk', '4.0'); gi.require_version('Adw', '1')"
+which ffmpeg ffprobe mpv playerctl
+```
+If any package is missing on Ubuntu/Debian:
+```bash
+sudo apt install python3-pil python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 ffmpeg mpv libheif1 playerctl
+```
+
+### Step 2 — Run Automated Linux & Color-Spec Tests
+```bash
+uv venv --python /usr/bin/python3 --system-site-packages .venv
+uv pip install --python .venv/bin/python pytest
+.venv/bin/python -m pytest tests/test_linux.py -v
+```
+**Pass criteria**:
+- All tests in `tests/test_linux.py` pass (`0` failures), including live FFmpeg 10-bit HLG / PQ / 8-bit SDR swatch checks and `docs/hdr-sdr-spec.md` SSoT parity.
+
+### Step 3 — Install Extension & systemd Services, Configure Monitors, and Launch
+```bash
+bash platforms/linux/scripts/install_linux.sh
+bash platforms/linux/scripts/start_linux.sh
+```
+- Note: On a fresh GNOME Wayland session where `luminadesk@local` did not previously exist in `~/.local/share/gnome-shell/extensions/`, GNOME Shell may require a one-time log-out/log-in before `gnome-extensions enable luminadesk@local` discovers it.
+- To personalize monitors (e.g., `HDMI-1` = `hud_and_gallery`, `DP-2` = `gallery_only`), photo folder, or optional read-only NTFS `disk_uuid` + `relative_dir`, edit local gitignored `config/settings.json` or open the native GTK4 Settings UI:
+  ```bash
+  python3 platforms/linux/core/settings_ui_linux.py
+  ```
+
+### Step 4 — End-to-End Live Verification
+```bash
+python3 platforms/linux/scripts/verify_linux.py
+```
+**Pass criteria**:
+- Telemetry reports live CPU, RAM, hwmon temp / clock, NVML GPU/VRAM, and 100% ASCII English weather description.
+- Per-monitor `frame_<connector>.json` confirms `gallery_only` monitors have `hud_rect_phys == {0,0,0,0}` and `scrim_max_alpha == 0.0`.
+- Live `Shell.Screenshot` capture succeeds for every active monitor with `gpu_shaders_active == True`, `8` Liquid Glass cards on `hud_and_gallery`, `0` on `gallery_only`, PQ `ColorState` on HDR photo cards (and `video_minimized == True` + BT.2020 PQ `ColorState` when native HDR video plays), and zero `luminadesk` errors in `journalctl`.
+
+### Step 5 — Linux Troubleshooting Cheat Sheet
+
+| Symptom | Diagnostic File / Check | Fix |
+| :--- | :--- | :--- |
+| Extension not listed by `gnome-extensions list` | `~/.local/share/gnome-shell/extensions/luminadesk@local` | Verify directory was copied by `install_linux.sh` (never symlinked); on Wayland, log out & back in once so GNOME Shell scans newly added extensions. |
+| HDR photos look washed out or SDR | `~/.cache/luminadesk/verify_state.json` | Ensure display has HDR enabled (`color-mode: 1` in Mutter DisplayConfig) and `libheif1` + `ffmpeg` are installed. Never use `mpv` or `rgb48le`/`alphamerge` for static HDR photos. |
+| HDR video lacks `HDR` badge or overlaps glitch | `verify_state.json` (`video_minimized`, `video_pq_bt2020`) | Re-run `install_linux.sh` so `~/.local/share/gnome-shell/extensions/luminadesk@local/` matches the repo, then log out & back in once so GNOME Shell reloads the ESM modules. |
+| Desktop icons / right-click blocked | `videoBridge.js` (`isActorOnDesktop`) | All LuminaDesk actors in `_backgroundGroup` must remain `reactive: false`; interaction uses DING-piercing `global.get_pointer()` polling. |
+| Settings changes don't hot-reload | `~/.cache/luminadesk/reload.req` + `ctrl/` | Confirm `luminadesk-gallery.service` is running and `luminadesk@local` is enabled. |

@@ -87,7 +87,7 @@
     "adaptive_theme": true,
     "backdrop_style": "spatial_gradient",
     "hdr_output": "auto",
-    "hdr_video_mode": "tonemap",
+    "hdr_video_mode": "auto",
     "geocode_language": "en",
     "crossfade_ms": 1400
   }

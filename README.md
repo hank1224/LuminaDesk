@@ -69,10 +69,10 @@ LuminaDesk 就是為了解決這三件事而生：**不強迫你挑選「夠好�
 打開你慣用的 AI 助手（**Antigravity / Claude Code / Cursor / Codex**），直接貼上這句話即可：
 
 > **請幫我安裝並設定 `https://github.com/hank1224/LuminaDesk`，依照 [`AGENTS.md`](AGENTS.md)**  
-> **判斷我的作業系統（Windows 11 或 macOS），完成環境建置、相片來源綁定與驗證後啟動。**
+> **判斷我的作業系統（Windows 11、macOS 或 Linux），完成環境建置、相片來源綁定與驗證後啟動。**
 
 <details>
-<summary>🔧 想自己手動安裝？（展開查看 Windows 11 / macOS 快速指令）</summary>
+<summary>🔧 想自己手動安裝？（展開查看 Windows 11 / macOS / Linux 快速指令）</summary>
 
 #### Windows 11
 ```powershell
@@ -93,6 +93,15 @@ open platforms/macos/build/LuminaDesk.app
 ```
 首次啟動時點擊允許「照片」存取即可直讀 iCloud 照片圖庫（也可加 `--demo` 先用內建示範圖體驗）。
 
+#### Linux（Ubuntu 24.04 / 26.04 · GNOME Shell 46–50 Wayland）
+```bash
+git clone https://github.com/hank1224/LuminaDesk.git
+cd LuminaDesk
+bash platforms/linux/scripts/install_linux.sh
+bash platforms/linux/scripts/start_linux.sh
+```
+點擊 GNOME 頂部狀態列的 LuminaDesk 圖示即可開啟原生深色 GTK4 設定視窗，自由配置多螢幕模式、相片來源與液態玻璃風格。
+
 </details>
 
 ---
@@ -105,15 +114,15 @@ LuminaDesk 採用 **「演算法與契約共核 ＋ 各平台原生 GPU 渲染�
 | :--- | :---: | :---: | :---: |
 | **Windows 11**（24H2 / 26H2+） | ✅&nbsp;**已完成** | [查看說明](docs/platform-windows.md) | [建置指南](platforms/windows/README.md) |
 | **macOS 14+ / 26+**（Apple Silicon） | ✅&nbsp;**已完成** | [查看說明](docs/platform-macos.md) | [建置指南](platforms/macos/README.md) |
-| **Linux**（Wayland / X11） | 🚧&nbsp;**規劃中** | — | [路線圖](platforms/linux/README.md) |
+| **Linux**（GNOME Wayland HDR） | ✅&nbsp;**已完成** | [查看說明](docs/platform-linux.md) | [建置指南](platforms/linux/README.md) |
 
 ---
 
 ## 📚 分層文件導覽
 
-- 👤 **使用者指南**：[README.md](README.md)（本頁）— 產品理念、痛點、安裝與雙平台對照。
-- 🤖 **AI Agent 手冊**：[AGENTS.md](AGENTS.md) — Windows 11 / macOS 自動化建置、安全紅線、驗證與排錯。
-- ⚖️ **平台特性與取捨**：[docs/platform-windows.md](docs/platform-windows.md) · [docs/platform-macos.md](docs/platform-macos.md)
+- 👤 **使用者指南**：[README.md](README.md)（本頁）— 產品理念、痛點、安裝與三平台對照。
+- 🤖 **AI Agent 手冊**：[AGENTS.md](AGENTS.md) — Windows 11 / macOS / Linux 自動化建置、安全紅線、驗證與排錯。
+- ⚖️ **平台特性與取捨**：[docs/platform-windows.md](docs/platform-windows.md) · [docs/platform-macos.md](docs/platform-macos.md) · [docs/platform-linux.md](docs/platform-linux.md)
 - 🏗️ **開發者架構文件**：[docs/architecture.md](docs/architecture.md) — 三平台共享 JSON 契約、HDR 校準與渲染管線。
 - 🎨 **HDR / SDR 色彩規範**：[docs/hdr-sdr-spec.md](docs/hdr-sdr-spec.md) — 跨平台色調映射與 `HDR` 徽章顯示基準。
 
@@ -121,10 +130,11 @@ LuminaDesk 採用 **「演算法與契約共核 ＋ 各平台原生 GPU 渲染�
 
 ## 🔒 隱私與安心承諾
 
-- **照片完全留在你的裝置**：直接讀取本機同步資料夾（Windows）或透過系統 PhotoKit 讀取（macOS），絕不上傳任何私人照片、影片或定位資訊。
+- **照片完全留在你的裝置**：直接讀取本機同步資料夾（Windows / Linux，支援唯讀 NTFS 掛載）或透過系統 PhotoKit 讀取（macOS），絕不上傳任何私人照片、影片或定位資訊。
 - **乾淨安全、不碰高風險驅動**：
   - Windows 全程使用 PSF 官方簽章 Python、微軟簽章 DLL 與 WHQL 簽章 PawnIO，通過 Smart App Control，絕不使用會衝突反作弊的 `WinRing0`。
   - macOS 全程免 `sudo`、免裝背景常駐 daemon 或第三方監控套件。
+  - Linux 僅使用發行版官方套件與 `systemd --user` 使用者服務，免裝高風險核心驅動，雙系統相片槽全程以唯讀模式掛載。
 - **金鑰與個人設定隔離**：`config/settings.json` 與 `config/api_keys.json` 皆預設排除於版本控制之外。
 
 ---

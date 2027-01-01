@@ -1,0 +1,472 @@
+"""Automated test suite for LuminaDesk Linux Platform & Cross-Platform Shared Core.
+
+Enforces docs/hdr-sdr-spec.md and docs/architecture.md invariants on Linux:
+- Single Source of Truth HDR->SDR video tonemapping (npl=130, hable, desat=0, iec61966-2-1, m=gbr:r=pc)
+- Live FFmpeg 10-bit HLG, 10-bit PQ, and 8-bit BT.709 SDR reference swatch verification
+- 1-6 card collage solver & gallery_only zero-whitespace layout geometry
+- Spatial RBF gradient anchors & Material You WCAG AA >= 4.5:1 contrast
+- RotationScheduler occlusion freeze + 15s reveal grace
+- Fair single-video shuffle-bag distribution across monitors
+- Output-aware HDR badge contract (4 conditions strictly enforced)
+- CWA Chinese -> English weather translation & cache auto-translation
+- Live Linux telemetry (/proc/stat, /proc/meminfo, hwmon, cpufreq, NVML/sysfs)
+- Direct libheif.so.1 HEIC Gain Map + 16-bit planar PQ composition (rgba64le)
+- Boomerang ping-pong sequence & clip generation
+- GLSL shader structure validation & GTK4 Settings UI logic
+- Windows core modules syntax parity check (zero regressions)
+"""
+from __future__ import annotations
+
+import array
+import json
+from pathlib import Path
+import py_compile
+import shutil
+import subprocess
+import sys
+import time
+
+from PIL import Image
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "core"))
+sys.path.insert(0, str(ROOT / "platforms" / "linux" / "core"))
+
+import collage_core as cc  # noqa: E402
+import collector_linux as col  # noqa: E402
+import color_spec as cs  # noqa: E402
+import hud_canvas as hc  # noqa: E402
+import photoframe_linux as pf  # noqa: E402
+import settings_ui_linux as sui  # noqa: E402
+import video_linux as vlin  # noqa: E402
+
+
+def test_shared_core_syntax_including_windows_modules():
+    """Ensure shared refactor introduces zero syntax regressions in Windows modules."""
+    for rel in (
+        "core/color_spec.py",
+        "core/collage_core.py",
+        "core/video_win.py",
+        "core/collector_win.py",
+        "core/photoframe_win.py",
+        "core/hud_canvas.py",
+        "platforms/linux/core/collector_linux.py",
+        "platforms/linux/core/video_linux.py",
+        "platforms/linux/core/photoframe_linux.py",
+        "platforms/linux/core/settings_ui_linux.py",
+        "platforms/linux/scripts/verify_linux.py",
+    ):
+        py_compile.compile(str(ROOT / rel), doraise=True)
+
+
+def test_alert_hysteresis():
+    st = cs.AlertState({"warning": 80, "critical": 95, "hold_seconds": 3, "hysteresis": 5})
+    assert st.update(50, 0.0) == "normal"
+    assert st.update(85, 1.0) == "normal"
+    assert st.update(85, 4.1) == "warning"
+    assert st.update(77, 5.0) == "warning"
+    assert st.update(74, 6.0) == "normal"
+    assert st.update(None, 7.0) == "unknown"
+
+
+def test_cwa_weather_english_translation_and_cache():
+    cases = [
+        ("晴", None, "Clear"),
+        ("晴時多雲", None, "Mostly Clear"),
+        ("多雲時晴", None, "Partly Clear"),
+        ("多雲", None, "Partly Cloudy"),
+        ("多雲時陰", None, "Mostly Cloudy"),
+        ("陰", None, "Cloudy"),
+        ("陰有雨", None, "Cloudy, Rain"),
+        ("陰有大雨", None, "Cloudy, Heavy Rain"),
+        ("多雲有陣雨", None, "Partly Cloudy, Showers"),
+        ("陰有雷陣雨", None, "Cloudy, Thundershowers"),
+        ("-99", "04", "Partly Cloudy"),
+        ("", "15", "Partly Cloudy, Thundershowers"),
+        ("-99", None, "Fair"),
+    ]
+    for raw_zh, wx_code, expected in cases:
+        out = cs.translate_cwa_weather(raw_zh, wx_code=wx_code)
+        assert out == expected, f"Expected {expected!r} for {raw_zh!r}/{wx_code!r}, got {out!r}"
+        assert all(32 <= ord(c) <= 126 for c in out)
+
+    cached = col.valid_weather_cache({
+        "temperature": 18.0, "feels": 17.0, "humidity": 65.0,
+        "rain": 0.0, "wind": 3.0, "fetched_at": time.time(),
+        "description": "陰", "direction": "E",
+    })
+    assert cached is not None and cached["description"] == "Cloudy"
+
+
+def test_hdr_video_sdr_tonemap_ssot_and_ffmpeg_swatches():
+    """Enforce docs/hdr-sdr-spec.md invariants on Linux with live FFmpeg 10-bit HLG/PQ/8-bit SDR swatches."""
+    assert cs.HDR_TO_SDR_NPL == 130
+    assert cs.HDR_TO_SDR_TONEMAP == "hable"
+    assert cs.HDR_TO_SDR_DESAT == 0
+    assert cs.HDR_TO_SDR_OUTPUT_TRC == "iec61966-2-1"
+    assert vlin.build_hdr_to_sdr_tonemap_vf is cs.build_hdr_to_sdr_tonemap_vf
+
+    vf_rgba = cs.build_hdr_to_sdr_tonemap_vf("rgba")
+    vf_rgb24 = cs.build_hdr_to_sdr_tonemap_vf("rgb24")
+    assert "npl=130" in vf_rgba and "tonemap=hable:desat=0" in vf_rgba
+    assert "t=iec61966-2-1:m=gbr:r=pc" in vf_rgba
+    assert vf_rgba.endswith("format=rgba") and vf_rgb24.endswith("format=rgb24")
+
+    # Verify video_linux.py does NOT duplicate hardcoded zscale filter strings
+    vlin_src = (ROOT / "platforms" / "linux" / "core" / "video_linux.py").read_text(encoding="utf-8")
+    assert "zscale=t=linear" not in vlin_src
+    assert "build_hdr_to_sdr_tonemap_vf" in vlin_src
+
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        pytest.skip("FFmpeg not installed")
+
+    w, h = 500, 40
+
+    def _make_yuv420p10(signals):
+        y = array.array("H", [0] * (w * h))
+        for i, s in enumerate(signals):
+            val = int(round(64 + s * 876))
+            for r in range(h):
+                off = r * w + i * 100
+                for c in range(100):
+                    y[off + c] = val
+        uv = array.array("H", [512] * ((w // 2) * (h // 2)))
+        return y.tobytes() + uv.tobytes() + uv.tobytes()
+
+    def _run_swatches(pix_fmt, raw, vf):
+        proc = subprocess.run(
+            [
+                ffmpeg, "-v", "error", "-f", "rawvideo", "-pix_fmt", pix_fmt,
+                "-s", f"{w}x{h}", "-i", "pipe:0", "-vf", vf,
+                "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1",
+            ],
+            input=raw, capture_output=True, check=False,
+        )
+        assert proc.returncode == 0 and len(proc.stdout) == w * h * 4
+        return [proc.stdout[(20 * w + i * 100 + 50) * 4] for i in range(5)]
+
+    raw_hlg = _make_yuv420p10([0.0, 0.38, 0.50, 0.75, 1.00])
+    hlg_out = _run_swatches(
+        "yuv420p10le", raw_hlg,
+        f"setparams=color_primaries=bt2020:color_trc=arib-std-b67:colorspace=bt2020nc:range=tv,{vf_rgba}",
+    )
+    assert hlg_out[0] <= 2
+    assert 96 <= hlg_out[2] <= 118
+    assert 165 <= hlg_out[3] <= 198
+    assert 240 <= hlg_out[4] <= 255
+
+    def _nits_to_pq(nits):
+        L = nits / 10000.0
+        m1, m2 = 2610.0 / 16384.0, 2523.0 / 32.0
+        c1, c2, c3 = 3424.0 / 4096.0, 2413.0 / 128.0, 2392.0 / 128.0
+        lm1 = L ** m1
+        return ((c1 + c2 * lm1) / (1.0 + c3 * lm1)) ** m2
+
+    raw_pq = _make_yuv420p10([_nits_to_pq(n) for n in (0.0, 18.0, 100.0, 203.0, 1000.0)])
+    pq_out = _run_swatches(
+        "yuv420p10le", raw_pq,
+        f"setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc:range=tv,{vf_rgba}",
+    )
+    assert pq_out[0] <= 2
+    assert 120 <= pq_out[2] <= 155
+    assert 165 <= pq_out[3] <= 198
+    assert 240 <= pq_out[4] <= 255
+
+    y8 = bytearray(w * h)
+    for i, val in enumerate((16, 64, 126, 180, 235)):
+        for r in range(h):
+            off = r * w + i * 100
+            y8[off:off + 100] = bytes([val]) * 100
+    uv8 = bytes([128]) * ((w // 2) * (h // 2))
+    sdr_out = _run_swatches(
+        "yuv420p", bytes(y8) + uv8 + uv8,
+        f"setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv,scale={w}:{h}:flags=lanczos+accurate_rnd+full_chroma_int,format=rgba",
+    )
+    assert sdr_out[0] <= 2 and 124 <= sdr_out[2] <= 132 and sdr_out[4] >= 253
+
+
+def test_collage_1_to_6_and_gallery_only_zero_whitespace():
+    settings = col.read_json(ROOT / "config" / "settings.example.json")
+    mon_dp = dict(connector="DP-2", primary=True, x=1920, y=0, scale=1.25, physical_w=2560, physical_h=1440, taskbar_h=60, hdr_active=True)
+    hud_r, gal_r = cc.compute_layout_geometry(mon_dp, settings, layout_mode="gallery_only")
+    assert hud_r == (0, 0, 0, 0)
+    assert gal_r[0] == round(44 * 1.25)
+
+    img = Image.new("RGB", (400, 300), (24, 90, 140))
+    grad, theme = cc.compute_spatial_gradient_and_theme([img], [gal_r], mon_dp, settings, layout_mode="gallery_only")
+    assert grad["scrim_max_alpha"] == 0.0
+    assert grad["hud_right_norm"] == 0.0
+    assert theme["text_contrast"] >= 4.5
+    assert theme["accent_contrast"] >= 4.5
+
+    for n in range(1, 7):
+        items = [
+            dict(
+                srgb=Image.new("RGB", (3024 if i % 2 == 0 else 4032, 4032 if i % 2 == 0 else 3024), (40 + i * 25, 80, 140)),
+                entry={"path": f"p{i}.heic"},
+            )
+            for i in range(n)
+        ]
+        ordered, slots = cc.solve_collage(items, gal_r, gap=24)
+        assert len(ordered) == n and len(slots) == n
+        gx, gy, gw, gh = gal_r
+        for sx, sy, sw, sh in slots:
+            assert sw > 0 and sh > 0
+            assert sx >= gx - 1 and sy >= gy - 1
+            assert sx + sw <= gx + gw + 2 and sy + sh <= gy + gh + 2
+
+
+def test_rotation_scheduler_and_fair_video_bag():
+    sched = cc.RotationScheduler(reveal_grace_seconds=15.0)
+    assert sched.step(["HDMI-1", "DP-2"], set(), interval=600.0, dt_sec=0.1) == ["HDMI-1", "DP-2"]
+    sched.reset("HDMI-1", 600.0)
+    sched.reset("DP-2", 600.0)
+
+    for _ in range(598):
+        assert sched.step(["HDMI-1"], set(), interval=600.0, dt_sec=1.0) == []
+    # Occluded -> countdown completely frozen
+    for _ in range(120):
+        assert sched.step(["HDMI-1"], {"HDMI-1"}, interval=600.0, dt_sec=1.0) == []
+    assert pytest.approx(sched.remaining["HDMI-1"], abs=0.05) == 2.0
+    # Uncovered -> 15s grace window prevents abrupt jump
+    assert sched.step(["HDMI-1"], set(), interval=600.0, dt_sec=0.1) == []
+    assert sched.remaining["HDMI-1"] >= 15.0
+
+    bag: list[str] = []
+    mons = ["HDMI-1", "DP-2"]
+    picks = [cc.pick_fair_video_monitor(mons, mons, bag) for _ in range(20)]
+    assert picks.count("HDMI-1") == 10 and picks.count("DP-2") == 10
+
+
+def test_output_aware_hdr_badge_contract():
+    renderer = hc.HudCanvasRenderer(ROOT / "assets" / "fonts")
+    hdr_item = {
+        "kind": "photo", "date": "01 Jan 2027", "time": "14:30", "weekday": "Fri",
+        "location": "Taipei, Taiwan", "device": "iPhone 17 Pro Max",
+        "specs": "24mm f/1.78", "format": "HEIC", "megapixels": "24MP",
+        "resolution": "4284×5712", "file_size": "2.1 MB",
+        "is_hdr": True, "gainmap_path": "/tmp/fake/card_0.gain",
+    }
+    vid_item = dict(hdr_item, kind="video", is_hdr=False, gainmap_path="")
+    frame_p = {"theme": {"mode": "dark", "accent": "FF83AB"}, "items": [hdr_item]}
+    frame_v = {"theme": {"mode": "dark", "accent": "FF83AB"}, "items": [vid_item]}
+
+    img_hdr = renderer.render_image(480, 944, settings={}, state=None, music=None, frame=frame_p, photo_display_hdr=True)
+    img_sdr = renderer.render_image(480, 944, settings={}, state=None, music=None, frame=frame_p, photo_display_hdr=False)
+    img_vh = renderer.render_image(480, 944, settings={}, state=None, music=None, frame=frame_v, photo_display_hdr=True)
+    img_vs = renderer.render_image(480, 944, settings={}, state=None, music=None, frame=frame_v, photo_display_hdr=False)
+
+    assert img_hdr.crop((350, 720, 460, 750)).tobytes() != img_sdr.crop((350, 720, 460, 750)).tobytes()
+    assert img_vh.crop((350, 720, 460, 750)).tobytes() == img_vs.crop((350, 720, 460, 750)).tobytes()
+
+
+def test_linux_telemetry_collector_live():
+    cpu = col.CPU()
+    net = col.Network("auto")
+    net.sample(time.monotonic())
+    time.sleep(0.15)
+    c_val = cpu.sample()
+    assert c_val is not None and 0.0 <= c_val <= 100.0
+
+    ram = col.sample_memory()
+    assert ram["total"] and ram["total"] > 1_000_000_000
+    assert 0.0 < ram["percent"] < 100.0
+
+    clk = col.sample_cpu_clock_ghz()
+    assert clk is not None and 0.4 <= clk <= 7.5
+
+    temp = col.CPUTemperature("auto").sample(time.monotonic())
+    assert temp["clock_ghz"] is not None
+
+    gpu = col.GPU()
+    try:
+        g_val = gpu.sample()
+        if g_val["vram_total"] is not None:
+            assert g_val["vram_total"] > 500_000_000
+            assert g_val["celsius"] is not None and 10.0 <= g_val["celsius"] <= 115.0
+    finally:
+        gpu.close()
+
+
+def test_linux_16bit_pq_hdr_pipeline_and_demo_bundle(tmp_path):
+    # 1. Verify pure 16-bit planar FFmpeg PQ composition emits exact rgba64le size
+    base = Image.new("RGB", (64, 48), (180, 140, 90))
+    gain = Image.new("L", (64, 48), 220)
+    mask = pf.make_rounded_mask((64, 48), 12)
+    out_raw = tmp_path / "test_hdr.rgba16"
+    ok = pf.compose_hdr_pq_raw(base, gain, mask, out_raw, sdr_white_nits=203.0, headroom=2.55)
+    assert ok and out_raw.stat().st_size == 64 * 48 * 8
+
+    # 2. Verify end-to-end prepare_next_frame on built-in demo photos for both modes
+    demo_dir = ROOT / "assets" / "demo" / "photos"
+    lib = pf.MediaLibrary()
+    lib.scan(demo_dir)
+    assert len(lib.photos) >= 1
+    geo = pf.ReverseGeocoder(tmp_path / "geo.json")
+    cfg = col.read_json(ROOT / "config" / "settings.example.json")
+
+    mon_hud = dict(connector="HDMI-1", primary=False, x=0, y=0, scale=1.0, physical_w=1920, physical_h=1080, taskbar_h=48, hdr_active=False)
+    b_hud = pf.prepare_next_frame(lib, geo, cfg, tmp_path, monitor=mon_hud, layout_mode="hud_and_gallery", allow_video=False)
+    assert b_hud["payload"]["layout_mode"] == "hud_and_gallery"
+    assert b_hud["payload"]["hud_rect_phys"]["w"] > 0
+    assert Path(b_hud["payload"]["items"][0]["card_png_path"]).is_file()
+
+    mon_wall = dict(connector="DP-2", primary=True, x=1920, y=0, scale=1.25, physical_w=2560, physical_h=1440, taskbar_h=60, hdr_active=True)
+    b_wall = pf.prepare_next_frame(lib, geo, cfg, tmp_path, monitor=mon_wall, layout_mode="gallery_only", allow_video=False)
+    assert b_wall["payload"]["layout_mode"] == "gallery_only"
+    assert b_wall["payload"]["hud_rect_phys"] == {"x": 0, "y": 0, "w": 0, "h": 0}
+    assert b_wall["payload"]["gradient"]["scrim_max_alpha"] == 0.0
+
+
+def test_boomerang_sequence_and_glsl_shaders_and_settings_builder():
+    assert cs.build_boomerang_sequence(0) == []
+    assert cs.build_boomerang_sequence(5) == [0, 1, 2, 3, 4, 3, 2, 1]
+    assert cs.compute_video_loop_dim(5.0, 10.0) == pytest.approx(1.0)
+    assert 0.28 < cs.compute_video_loop_dim(9.75, 10.0) < 0.99
+
+    glsl_src = (ROOT / "assets" / "shaders" / "luminadesk.glsl").read_text(encoding="utf-8")
+    for sym in ("eval_spatial_rbf", "kawase_downsample", "kawase_upsample", "eval_liquid_glass_panel", "p3_linear_to_scrgb", "triangular_dither"):
+        assert sym in glsl_src
+
+    ext_dir = ROOT / "platforms" / "linux" / "gnome-extension" / "luminadesk@local"
+    meta = json.loads((ext_dir / "metadata.json").read_text(encoding="utf-8"))
+    assert meta["uuid"] == "luminadesk@local"
+    assert "50" in meta["shell-version"]
+    for js_file in ("extension.js", "monitorHost.js", "shaders.js", "hudPainter.js", "videoBridge.js", "panelMenu.js"):
+        assert (ext_dir / js_file).is_file()
+
+    # Settings UI builder & weight normalization
+    pcts = cc.normalize_percentages([20, 30, 22, 14, 9, 5])
+    assert pytest.approx(sum(pcts), abs=1e-6) == 100.0
+    updated = sui.build_updated_settings(
+        base_settings={"monitors": {}, "photo_frame": {}},
+        mon_modes={"HDMI-1": "hud_and_gallery", "DP-2": "gallery_only"},
+        sync_gallery=False,
+        source_dir="assets/demo/photos",
+        interval_seconds=600,
+        crossfade_ms=1400,
+        include_videos=True,
+        video_probability=0.22,
+        boomerang_enabled=True,
+        boomerang_max_seconds=5.0,
+        count_weights=[20, 30, 22, 14, 9, 5],
+        hdr_output="auto",
+        hdr_video_mode="auto",
+        glass_style="regular",
+        temp_fallback="clock",
+        weather_enabled=True,
+        music_enabled=True,
+    )
+    assert updated["monitors"]["HDMI-1"]["mode"] == "hud_and_gallery"
+    assert updated["monitors"]["DP-2"]["mode"] == "gallery_only"
+    assert updated["glass"]["style"] == "regular"
+    assert updated["photo_frame"]["hdr_video_mode"] == "auto"
+
+
+def test_native_hdr_video_argv_linear_loop_dim_and_10bit_boomerang(tmp_path):
+    """Verify Wayland Vulkan 10-bit PQ HDR video argv, 1:1 HiDPI sizing, LINEAR loop dim, and 10-bit HDR Boomerang."""
+    mon_hdr = dict(connector="DP-2", scale=1.25, hdr_active=True)
+    mon_sdr = dict(connector="HDMI-1", scale=1.0, hdr_active=False)
+
+    # 1. HDR video on HDR monitor (auto mode) -> Vulkan waylandvk 10-bit PQ + calibrated peak + 1:1 physical geometry
+    argv_hdr, use_hdr, peak = vlin.build_mpv_argv(
+        video_path="/tmp/test.mov",
+        slot_logical=(44, 86, 523, 931),
+        slot_phys=(55, 108, 654, 1164),
+        duration=15.0,
+        monitor=mon_hdr,
+        pf_cfg={"hdr_output": "auto", "hdr_video_mode": "auto"},
+        source_is_hdr=True,
+        sdr_white_nits=203.0,
+        headroom=2.55,
+        cache_dir=tmp_path,
+    )
+    assert use_hdr is True
+    assert peak == 518
+    assert "--hidpi-window-scale=no" in argv_hdr
+    assert "--geometry=654x1164" in argv_hdr
+    assert "--gpu-api=vulkan" in argv_hdr
+    assert "--gpu-context=waylandvk" in argv_hdr
+    assert "--target-colorspace-hint=yes" in argv_hdr
+    assert "--target-prim=bt.2020" in argv_hdr
+    assert "--target-trc=pq" in argv_hdr
+    assert "--target-peak=518" in argv_hdr
+    assert "--hdr-reference-white=203" in argv_hdr
+    assert "--dither-depth=10" in argv_hdr
+    assert "--wayland-internal-vsync=yes" in argv_hdr
+    assert "--scale=bilinear" in argv_hdr
+
+    # 2. HDR video on SDR monitor -> canonical SDR tonemap (npl=130, bt.709, srgb, hint=no)
+    argv_sdr, use_hdr_sdr, peak_sdr = vlin.build_mpv_argv(
+        video_path="/tmp/test.mov",
+        slot_logical=(44, 86, 523, 931),
+        duration=15.0,
+        monitor=mon_sdr,
+        pf_cfg={"hdr_output": "auto", "hdr_video_mode": "auto"},
+        source_is_hdr=True,
+        cache_dir=tmp_path,
+    )
+    assert use_hdr_sdr is False and peak_sdr == 0
+    assert "--target-colorspace-hint=no" in argv_sdr
+    assert "--target-prim=bt.709" in argv_sdr
+    assert "--target-trc=srgb" in argv_sdr
+    assert f"--target-peak={cs.HDR_TO_SDR_NPL}" in argv_sdr
+
+    # 3. HDR video on HDR monitor when user explicitly selects tonemap -> canonical SDR tonemap
+    argv_tm, use_hdr_tm, _ = vlin.build_mpv_argv(
+        video_path="/tmp/test.mov",
+        slot_logical=(44, 86, 523, 931),
+        duration=15.0,
+        monitor=mon_hdr,
+        pf_cfg={"hdr_output": "auto", "hdr_video_mode": "tonemap"},
+        source_is_hdr=True,
+        cache_dir=tmp_path,
+    )
+    assert use_hdr_tm is False
+    assert "--target-colorspace-hint=no" in argv_tm and "--target-trc=srgb" in argv_tm
+
+    # 4. SDR video on HDR monitor -> never forced into PQ
+    argv_s_on_h, use_hdr_s, _ = vlin.build_mpv_argv(
+        video_path="/tmp/sdr.mp4",
+        slot_logical=(44, 86, 523, 931),
+        duration=15.0,
+        monitor=mon_hdr,
+        pf_cfg={"hdr_output": "auto", "hdr_video_mode": "auto"},
+        source_is_hdr=False,
+        cache_dir=tmp_path,
+    )
+    assert use_hdr_s is False
+    assert "--target-trc=srgb" in argv_s_on_h and "--target-trc=pq" not in argv_s_on_h
+
+    # 5. loop_dim.glsl uses //!HOOK LINEAR with //!PARAM block first
+    dim_glsl, dim_lua = vlin.ensure_loop_dim_assets(tmp_path)
+    glsl_text = dim_glsl.read_text(encoding="utf-8")
+    assert glsl_text.startswith("//!PARAM lum_dim")
+    assert "//!HOOK LINEAR" in glsl_text
+    assert dim_lua.is_file()
+
+    # 6. 10-bit HDR Boomerang preserves BT.2020 HLG metadata when preserve_hdr=True
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg:
+        src_hlg = tmp_path / "src_hlg.mp4"
+        mk = subprocess.run(
+            [
+                ffmpeg, "-y", "-v", "error",
+                "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=30:duration=0.4",
+                "-vf", "format=yuv420p10le,setparams=color_primaries=bt2020:color_trc=arib-std-b67:colorspace=bt2020nc:range=tv",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p10le",
+                "-color_primaries", "bt2020", "-color_trc", "arib-std-b67", "-colorspace", "bt2020nc", "-color_range", "tv",
+                str(src_hlg),
+            ],
+            capture_output=True, check=False,
+        )
+        assert mk.returncode == 0
+        vinfo = vlin.probe_video_info(src_hlg)
+        assert vinfo["transfer"] == "arib-std-b67"
+        boom_hdr = vlin.build_boomerang_clip(src_hlg, vinfo, 160, 120, tmp_path, preserve_hdr=True)
+        assert boom_hdr is not None and boom_hdr.is_file()
+        b_info = vlin.probe_video_info(boom_hdr)
+        assert b_info["transfer"] == "arib-std-b67"
+        assert b_info["primaries"] == "bt2020"

@@ -144,6 +144,22 @@ class FontBank:
         self.fonts_dir = Path(fonts_dir)
         self._cache: dict[tuple[str, bool, int], ImageFont.FreeTypeFont] = {}
         win_fonts = Path(r"C:\Windows\Fonts")
+        linux_noto_cjk = next(
+            (p for p in (
+                Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
+                Path("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc"),
+                Path("/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc"),
+            ) if p.is_file()),
+            self.fonts_dir / "YuPearl-Medium.ttf",
+        )
+        linux_noto_cjk_bold = next(
+            (p for p in (
+                Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc"),
+                Path("/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc"),
+                Path("/usr/share/fonts/truetype/noto/NotoSansCJK-Bold.ttc"),
+            ) if p.is_file()),
+            linux_noto_cjk,
+        )
         self._files = {
             ("Metropolis", True): self.fonts_dir / "Metropolis Extra Bold.ttf",
             ("Metropolis", False): self.fonts_dir / "Metropolis Medium.ttf",
@@ -153,10 +169,10 @@ class FontBank:
             ("YuPearl", False): self.fonts_dir / "YuPearl-Medium.ttf",
             ("League Spartan", True): self.fonts_dir / "league-spartan.bold.ttf",
             ("League Spartan", False): self.fonts_dir / "league-spartan.bold.ttf",
-            ("Malgun", True): win_fonts / "malgunbd.ttf",
-            ("Malgun", False): win_fonts / "malgun.ttf",
-            ("SegoeUI", True): win_fonts / "segoeuib.ttf",
-            ("SegoeUI", False): win_fonts / "segoeui.ttf",
+            ("Malgun", True): win_fonts / "malgunbd.ttf" if (win_fonts / "malgunbd.ttf").is_file() else linux_noto_cjk_bold,
+            ("Malgun", False): win_fonts / "malgun.ttf" if (win_fonts / "malgun.ttf").is_file() else linux_noto_cjk,
+            ("SegoeUI", True): win_fonts / "segoeuib.ttf" if (win_fonts / "segoeuib.ttf").is_file() else self.fonts_dir / "Carlito-Bold.ttf",
+            ("SegoeUI", False): win_fonts / "segoeui.ttf" if (win_fonts / "segoeui.ttf").is_file() else self.fonts_dir / "Carlito-Regular.ttf",
         }
         self._fallback = self.fonts_dir / "YuPearl-Medium.ttf"
 

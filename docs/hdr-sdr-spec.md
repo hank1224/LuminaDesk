@@ -34,8 +34,8 @@
 | **2. Display P3 照片** | 8-bit Display P3 編碼 RGBA (`is_p3=True, has_gm=False`) | `p3_linear_to_scrgb(srgb_to_linear(base)) * dim * sdr_white_scale`（完整保留廣色域，不裁切負值分量） | `linear_to_srgb(saturate(p3_linear_to_scrgb(srgb_to_linear(base)) * dim))`（精確轉 BT.709 並安全夾限至 `[0..1]`） | **不顯示** |
 | **3. Apple HDR Gain Map 照片（HEIC）** | Base 圖（P3 或 sRGB）＋ 8-bit Gain Map (`R8_UNORM`) (`has_gm=True`) | Base 轉線性 scRGB 後乘上 `1.0 + (headroom - 1.0) * srgb_to_linear(gm)`，再乘 `dim * sdr_white_scale` | **完全忽略 Gain Map**，僅依 Base 圖（P3→sRGB 或 sRGB）輸出 Apple 原生 SDR 基準層，零過曝 | **僅在 HDR 螢幕顯示** |
 | **4. SDR 影片（BT.709 / sRGB）** | FFmpeg `swscale`（Lanczos + `accurate_rnd` + `full_chroma_int`）自動將 TV 範圍 `16–235` 展開為 full-range `0–255` sRGB RGBA (`is_p3=False`) | 同 sRGB 照片，精準對齊 `sdr_white_scale` | 同 sRGB 照片，零色偏、零灰階壓縮 | **不顯示** |
-| **5. HDR 影片 — HLG (`arib-std-b67` / iPhone Dolby Vision 8.4)** | 統一走 **§3 標準 HDR→SDR Tonemap 管線**，輸出 full-range sRGB (`iec61966-2-1`) RGBA (`is_p3=False, is_hdr=False, source_is_hdr=True`) | 以精準 SDR 基準亮度 (`sdr_white_scale`) 呈現，對比自然無過曝 | 直接以校準後 full-range sRGB 呈現，對比、中間調與高光滾降與 `libplacebo(spline)` 基準一致 | **不顯示**（目前為 SDR 還原輸出） |
-| **6. HDR 影片 — PQ (`smpte2084` / HDR10)** | 同上走 **§3 標準 HDR→SDR Tonemap 管線** | 同上 | 同上 | **不顯示** |
+| **5. HDR 影片 — HLG (`arib-std-b67` / iPhone Dolby Vision 8.4)** | **SDR 還原模式 (`tonemap`)**：走 **§3 標準 HDR→SDR Tonemap 管線**輸出 full-range sRGB (`is_hdr=False, source_is_hdr=True`)<br>**Linux 原生 HDR 模式 (`auto` / `native`)**：`mpv --vo=gpu-next --gpu-api=vulkan --gpu-context=waylandvk --hwdec=auto-safe` 10-bit `p010` 硬解（含 Dolby Vision RPU） | **原生 HDR 模式**：經 `wp_color_manager_v1` 輸出 10-bit BT.2020 PQ（`--target-colorspace-hint=yes`, `ref=203 nits`, `--target-peak=round(sdr_white*headroom)`），線性光域循環暗化（`//!HOOK LINEAR`），與 16-bit HDR 照片亮度對齊<br>**SDR 還原模式 (`tonemap`)**：以精準 SDR 基準亮度 (`sdr_white_scale`) 呈現，無過曝 | 統一走 **§3 標準 HDR→SDR Tonemap 管線**，以校準後 full-range sRGB 呈現，對比、中間調與高光滾降與 `libplacebo(spline)` 基準一致 | **僅在 HDR 螢幕＋原生 HDR 模式顯示**（SDR 還原模式絕不顯示） |
+| **6. HDR 影片 — PQ (`smpte2084` / HDR10)** | 同上（HDR 螢幕可走 Linux 原生 10-bit PQ 直出；SDR 螢幕或 `tonemap` 模式一律走 **§3 標準管線**） | 同上 | 同上 | **僅在 HDR 螢幕＋原生 HDR 模式顯示** |
 
 ### 精確 Display P3 (D65) → scRGB / BT.709 線性 3×3 矩陣
 ```hlsl
@@ -50,7 +50,7 @@ B_709 = -0.0196376 * R_p3 - 0.0786361 * G_p3 + 1.0982736 * B_p3
 ## 3. 標準 HDR → SDR 影片還原管線（Single Source of Truth）
 
 ### 3.1 唯一實作入口（嚴禁重複定義）
-- 定義位置：`core/video_win.py`
+- 定義位置：`core/color_spec.py`（由 `core/video_win.py` 與 `platforms/linux/core/video_linux.py` 共同匯入，嚴禁重複定義）
   - `HDR_TRANSFER_FUNCTIONS = ("arib-std-b67", "smpte2084")`
   - `HDR_TO_SDR_NPL = 130`
   - `HDR_TO_SDR_TONEMAP = "hable"`
@@ -97,14 +97,14 @@ zscale=t=linear:npl=130,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:de
 
 ## 5. `HDR` 徽章顯示契約（Output-Aware Badge Contract）
 
-HUD 左側 Photo Info Card 右上角的 `HDR` 標示**必須且僅能**在以下四項條件同時成立時顯示（`core/hud_canvas.py`）：
+HUD 左側 Photo Info Card 右上角的 `HDR` 標示**必須且僅能**在以下條件成立時顯示（`core/hud_canvas.py` / `hudPainter.js`）：
 
-1. `photo_display_hdr == True`（焦點卡片所在的實體螢幕確實以 HDR 模式輸出）
-2. `kind == "photo"`（非經 SDR tonemap 還原的影片）
-3. `item["is_hdr"] == True`
-4. `bool(item.get("gainmap_path"))`（確實載入有效 Apple HDR Gain Map 並於 GPU 展開高光）
+1. **必要前提**：`photo_display_hdr == True`（焦點卡片所在的實體螢幕確實以 HDR 模式輸出）
+2. **並滿足以下任一真實 HDR 輸出路徑**：
+   - **Apple HDR Gain Map 照片**：`kind == "photo"` 且 `item["is_hdr"] == True` 且 `bool(item.get("gainmap_path"))`（確實載入有效 Gain Map 並於 GPU 展開高光）。
+   - **原生 HDR 影片直出（Linux Wayland `wp_color_manager_v1` 10-bit PQ）**：`kind == "video"` 且 `item.get("source_is_hdr") == True` 且 `item.get("native_hdr_video") == True`（確實以原生 10-bit PQ / BT.2020 輸出至 HDR 螢幕，而非 SDR tonemap 還原）。
 
-> **未來升級為原生 HDR 影片播放時**：若未來實作 10-bit P010 / 16-bit scRGB GPU 直出影片紋理，必須先於本文件新增「原生 HDR 影片 × HDR 螢幕」與「原生 HDR 影片 × SDR 螢幕」兩欄規格並通過自動化測試，方可針對在 HDR 螢幕直出的影片開放 `HDR` 徽章。
+> **嚴格防誤標不變量**：經由 §3 SDR Tonemap 還原的影片（`native_hdr_video` 為 `False` 或未設定）、SDR 影片、以及任何顯示於 SDR 螢幕（`photo_display_hdr == False`）的卡片，**絕不可**顯示 `HDR` 徽章。
 
 ---
 

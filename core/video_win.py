@@ -26,38 +26,20 @@ import time
 
 from PIL import Image, ImageOps
 
+from color_spec import (  # noqa: E402
+    HDR_TO_SDR_DESAT,
+    HDR_TO_SDR_NPL,
+    HDR_TO_SDR_OUTPUT_TRC,
+    HDR_TO_SDR_TONEMAP,
+    HDR_TRANSFER_FUNCTIONS,
+    build_boomerang_sequence,
+    build_hdr_to_sdr_tonemap_vf,
+    compute_video_loop_dim,
+    is_hdr_transfer,
+    transfer_to_shader_mode,
+)
+
 LOG = logging.getLogger("luminadesk.video")
-
-# ---------------------------------------------------------------------------
-# Canonical HDR -> SDR Video Color Pipeline Constants (see docs/hdr-sdr-spec.md)
-# ---------------------------------------------------------------------------
-# Single source of truth shared by BOTH live video playback (video_win.py) and
-# poster still extraction (photoframe_win.py) to prevent exposure/gamma drift:
-# - HLG (arib-std-b67, iPhone Dolby Vision 8.4) and PQ (smpte2084) are decoded
-#   to linear light at npl=130 cd/m^2, gamut-mapped BT.2020 -> BT.709,
-#   tonemapped with Hable (desat=0 to prevent highlight washout), and encoded
-#   directly to Windows desktop full-range sRGB (iec61966-2-1, m=gbr, r=pc).
-HDR_TRANSFER_FUNCTIONS = ("arib-std-b67", "smpte2084")
-HDR_TO_SDR_NPL = 130
-HDR_TO_SDR_TONEMAP = "hable"
-HDR_TO_SDR_DESAT = 0
-HDR_TO_SDR_OUTPUT_TRC = "iec61966-2-1"
-
-
-def is_hdr_transfer(transfer: str | None) -> bool:
-    """Return True if the video stream color_transfer represents HDR (HLG or PQ)."""
-    return str(transfer or "").strip().lower() in HDR_TRANSFER_FUNCTIONS
-
-
-def build_hdr_to_sdr_tonemap_vf(output_pix_fmt: str = "rgba") -> str:
-    """Build the canonical FFmpeg HDR (HLG/PQ BT.2020) -> full-range sRGB SDR filter chain."""
-    return (
-        f"zscale=t=linear:npl={HDR_TO_SDR_NPL},"
-        "format=gbrpf32le,"
-        f"zscale=p=bt709,tonemap=tonemap={HDR_TO_SDR_TONEMAP}:desat={HDR_TO_SDR_DESAT},"
-        f"zscale=t={HDR_TO_SDR_OUTPUT_TRC}:m=gbr:r=pc,"
-        f"format={output_pix_fmt}"
-    )
 
 
 class GUID(ctypes.Structure):
@@ -185,15 +167,6 @@ def compute_video_cover_uv_bounds(
     v0 = (1.0 - vis_v) * 0.5
     return (0.0, v0, 1.0, 1.0 - v0)
 
-
-def transfer_to_shader_mode(transfer: str | None) -> int:
-    """Map FFprobe/video color_transfer string to PSVideoCard transfer_mode (0=SDR, 1=HLG, 2=PQ)."""
-    tr = str(transfer or "").strip().lower()
-    if tr == "arib-std-b67":
-        return 1
-    if tr == "smpte2084":
-        return 2
-    return 0
 
 _MF_INIT_LOCK = threading.Lock()
 _MF_STARTED = False
@@ -450,48 +423,6 @@ def extract_video_frame_mf(path: Path, vinfo: dict | None = None) -> Image.Image
         return img
     finally:
         reader.close()
-
-
-def build_boomerang_sequence(n_frames: int) -> list[int]:
-    """Build seamless IG-style ping-pong frame index cycle without repeating turnaround endpoints.
-
-    Example: n=4 -> [0, 1, 2, 3, 2, 1] (loops seamlessly back to 0).
-    """
-    n = int(n_frames)
-    if n <= 0:
-        return []
-    if n == 1:
-        return [0]
-    if n == 2:
-        return [0, 1]
-    return list(range(n)) + list(range(n - 2, 0, -1))
-
-
-def compute_video_loop_dim(
-    elapsed_sec: float,
-    duration_sec: float,
-    fade_out: float = 0.5,
-    fade_in: float = 0.4,
-    min_brightness: float = 0.28,
-) -> float:
-    """Compute Apple-style smooth brightness cushion at the loop boundary of a normal video.
-
-    Dims smoothly over the last `fade_out` seconds (0.5s) down to `min_brightness`,
-    then eases back to 1.0 over the first `fade_in` seconds (0.4s) of each subsequent loop.
-    """
-    if duration_sec <= max(1.6, fade_out + fade_in + 0.4) or elapsed_sec < 0.0:
-        return 1.0
-    pos = elapsed_sec % duration_sec
-    loop_idx = int(elapsed_sec // duration_sec)
-    if pos >= duration_sec - fade_out:
-        u = max(0.0, min(1.0, (pos - (duration_sec - fade_out)) / max(0.05, fade_out)))
-        e = u * u * (3.0 - 2.0 * u)
-        return 1.0 - (1.0 - min_brightness) * e
-    if loop_idx >= 1 and pos < fade_in:
-        u = max(0.0, min(1.0, pos / max(0.05, fade_in)))
-        e = u * u * (3.0 - 2.0 * u)
-        return min_brightness + (1.0 - min_brightness) * e
-    return 1.0
 
 
 class D3D11ZeroCopyVideoPlayer:

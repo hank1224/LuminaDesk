@@ -31,12 +31,12 @@ flowchart TB
         M5["零依賴 Darwin + IOHIDEventSystemClient (PMU tdie °C)\nAppleSmartBattery (W) + 記憶體壓力/Swap + PhotoKit + AppleScript"]
     end
 
-    subgraph Lin["Linux Native Shell（規劃中）"]
-        L1["Wayland wlr-layer-shell (background) / X11 _NET_WM_WINDOW_TYPE_DESKTOP"]
-        L2["OpenGL 4.5 / Vulkan (scRGB / HDR WSI) + libheif"]
-        L3["GLSL Shader: 移植自 luminadesk.hlsl"]
-        L4["GStreamer / libmpv 硬解動態影片"]
-        L5["/proc + sysfs hwmon + libnvidia-ml + MPRIS D-Bus"]
+    subgraph Lin["Linux Native Shell（已完成）"]
+        L1["GNOME Shell 46-50 _backgroundGroup Per-Monitor Host\n（預留 Wayland wlr-layer-shell 契約擴充）"]
+        L2["Mutter 18 原生 16-bit P3 PQ HDR (Clutter.ColorStateParams)\n＋ libheif.so.1 Gain Map ＋ EDID Peak 校準 (203 nits ref)"]
+        L3["GLSL Shader (Cogl.Snippet): 移植自 luminadesk.hlsl\nGPU Spatial RBF + Apple Liquid Glass (.regular/.clear/.frosted)"]
+        L4["隱藏 mpv (gpu-next / Vulkan 10-bit PQ HDR) win.minimize() + Clutter.Clone + Boomerang"]
+        L5["/proc + hwmon + cpufreq + libnvidia-ml.so.1 + MPRIS + GTK4/Adw Settings"]
     end
 
     Core --> Win
@@ -83,8 +83,8 @@ flowchart TB
   - 必須透過 `DisplayConfigGetDeviceInfo(DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL)` 取得該螢幕專屬的 `sdr_white_nits`（例如 240 nits → `sdr_white_scale = 3.0`），在所有輸出至 SwapChain 的 Pass 乘上 `sdr_white_scale`，才能與 SDR 副螢幕及 Windows 桌面亮度一致；HDR 照片高光再乘上 `headroom = (max_luminance * 0.975) / sdr_white_nits` 精準對齊螢幕峰值。
 - **macOS (`CAMetalLayer`, `rgba16Float`, `extendedLinearDisplayP3`)**：
   - 數值 `1.0` 原生對應系統 SDR 白點，直接使用 `NSScreen.maximumExtendedDynamicRangeColorComponentValue` 作為 `headroom`。
-- **Linux (Wayland `wp_color_management_v1` / SDR fallback)**：
-  - SDR 螢幕直接輸出 `sRGB`；啟用 Wayland HDR 時依 `luminance` 描述對齊參考白。
+- **Linux (Wayland `wp_color_manager_v1` / Mutter 18)**：
+  - SDR 螢幕直接輸出 `sRGB`（HDR 影片走 §3 標準 SDR Tonemap）；啟用 Wayland HDR 時對齊 BT.2408 `203 nits` 參考白與 EDID 峰值 headroom，靜態照片以 16-bit Display P3 PQ (`RGBA_16161616_PRE`) 合成、HDR 影片以 10-bit BT.2020 PQ (`waylandvk`) 原生直出。
 
 ---
 
@@ -92,4 +92,4 @@ flowchart TB
 
 1. **Phase 1（已完成）**：Python 共核 + Windows 11 原生 D3D11/DirectComposition 殼（100% 官方簽章、免編譯、過 Smart App Control）。
 2. **Phase 2（已完成）**：macOS Swift 6 / Metal / `NSGlassEffectView` 原生殼（直讀 PhotoKit iCloud、零依賴 `IOHID` + `AppleSmartBattery` 遙測、全英文設定介面）。
-3. **Phase 3（規劃中）**：補齊 Linux Wayland Layer-Shell + OpenGL/Vulkan 原生殼，並可視需要將共核抽象為獨立套件或 Rust `UniFFI` crate。
+3. **Phase 3（已完成）**：Linux GNOME Shell 46–50 Wayland 原生 GPU 殼（Cogl GLSL Liquid Glass + Spatial RBF + 16-bit P3 PQ HDR + GTK4/Libadwaita 設定視窗 + 共用 `color_spec.py` / `collage_core.py`），並完整相容 `state.json` / `frame_<monitor>.json` 契約供未來 `wlr-layer-shell` 擴充。
