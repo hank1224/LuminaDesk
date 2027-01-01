@@ -27,7 +27,7 @@ flowchart TB
         M1["底層視覺 NSWindow (.desktopWindow + 1)\n＋ 互動卡片 .nonactivatingPanel (.desktopIconWindow + 1)"]
         M2["NSImageView EDR (.high / .constrainedHigh)\nImageIO kCGImageSourceDecodeToHDR 原生解 Gain Map"]
         M3["原生 NSGlassEffectView (.clear / .regular + effectIsInteractive)\n＋ Metal 16-bit Spatial RBF 漸層（可選 Metal 玻璃）"]
-        M4["AVPlayerLayer + AVPlayerLooper（本地循環／串流單播＋Replay）"]
+        M4["AVPlayerLayer + AVPlayerLooper（本地／原檔循環；720p 串流走 .standard 單播＋Replay）"]
         M5["零依賴 Darwin + IOHIDEventSystemClient (PMU tdie °C)\nAppleSmartBattery (W) + 記憶體壓力/Swap + PhotoKit + AppleScript"]
     end
 
@@ -69,6 +69,11 @@ flowchart TB
 - `layout_mode`: `"hud_and_gallery"`（左側 480×944 HUD + 右側拼貼）或 `"gallery_only"`（`hud_rect = [0, 0, 0, 0]`、`scrim_max_alpha = 0.0` 全幅無留白）。
 - `gradient.anchors`: 最多 8 個調和色彩錨點 `{x, y, r, g, b, w}`，直接送入 GPU Fragment/Pixel Shader 在 16-bit 浮點緩衝區即時烘焙，避免寫入大型 PNG 並徹底消除 OLED 暗部色階。
 - `items[]`: 每張照片的實體像素座標 `slot_phys`、`colorspace`（`display_p3` / `srgb`）、`base_rgba_path` 與可選的 `gainmap_path`（8-bit Apple HDR Gain Map）。
+  - **macOS 選填品質契約（向下相容 Win/Linux，缺省不顯示）**：
+    - `media_quality`: `"original"`（完整原檔照片或影片）｜ `"cached"`（螢幕尺寸快取縮圖）｜ `"stream"`（iCloud 720p 串流代理）｜ `"loading"`（Stage 2 原圖升級或 iCloud 原檔影片下載中）。
+    - `download_progress`: `0..100`（選填，僅於 iCloud 原始影片背景下載中提供，每前進 ≥ 5% 更新 HUD 並隨換頁以 `PHImageManager.cancelImageRequest` 立即取消）。
+    - HUD 右上角緊鄰 `HDR` 依四態呈現小標示：照片完整原檔 **`ORIGINAL`**、照片螢幕快取 **`CACHED`**（載入中 **`LOADING`**）、影片完整原檔 **`ORIGINAL`**、iCloud 串流影片 **`STREAM`**（原檔下載中 **`DL xx%`**）。
+  - **macOS 專屬設定隔離**：僅 macOS 具 iCloud 快取／串流概念，設定視窗獨立出 **`iCloud Photos & Media Quality (macOS)`** 卡片集中管理 `prefer_local_cloud_assets` 與 `icloud_video_mode`（`"stream"` / `"original"`），不與跨平台通用設定混放。
 
 ---
 
@@ -83,6 +88,7 @@ flowchart TB
   - 必須透過 `DisplayConfigGetDeviceInfo(DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL)` 取得該螢幕專屬的 `sdr_white_nits`（例如 240 nits → `sdr_white_scale = 3.0`），在所有輸出至 SwapChain 的 Pass 乘上 `sdr_white_scale`，才能與 SDR 副螢幕及 Windows 桌面亮度一致；HDR 照片高光再乘上 `headroom = (max_luminance * 0.975) / sdr_white_nits` 精準對齊螢幕峰值。
 - **macOS (`CAMetalLayer`, `rgba16Float`, `extendedLinearDisplayP3`)**：
   - 數值 `1.0` 原生對應系統 SDR 白點，直接使用 `NSScreen.maximumExtendedDynamicRangeColorComponentValue` 作為 `headroom`。
+  - 逐螢幕動態範圍閘門（`DynamicRangePolicy`）：凡 SDR 螢幕（`!displayHDRActive`）、勾選 `sdr_compatibility_mode`、或 iCloud 720p 串流代理影片（`media_quality == "stream"`），`NSImageView` / `AVPlayerLayer` 一律鎖定 `.standard`（避免 `CALayer.preferredDynamicRange != .standard` 關閉系統正常 SDR tone mapping）；僅 HDR 螢幕上的完整原檔照片與完整原檔影片啟用 `.high`（單卡）或 `.constrainedHigh`（多卡並存）。
 - **Linux (Wayland `wp_color_manager_v1` / Mutter 18)**：
   - SDR 螢幕直接輸出 `sRGB`（HDR 影片走 §3 標準 SDR Tonemap）；啟用 Wayland HDR 時對齊 BT.2408 `203 nits` 參考白與 EDID 峰值 headroom，靜態照片以 16-bit Display P3 PQ (`RGBA_16161616_PRE`) 合成、HDR 影片以 10-bit BT.2020 PQ (`waylandvk`) 原生直出。
 

@@ -16,6 +16,17 @@
 
 | **系統與跨 SDK 相容** | 優先支援 **Apple Silicon (`arm64`)**；`Package.swift` 會依本機 macOS SDK（14–27）自動切換編譯旗標（`HAS_MACOS_26_SDK` / `HAS_MACOS_27_SDK`），舊 SDK 編譯自動退回 Metal Glass 與 `wantsExtendedDynamicRangeContent`，不中斷建置。 |
 
+## 四態品質標示與 macOS 專屬 iCloud 設定
+
+HUD 資訊卡右上角緊鄰 `HDR` 顯示目前實際渲染品質（`FrameItemContract.media_quality` / `download_progress`），並在設定視窗將 macOS 專屬雲端選項獨立集中於 **`iCloud Photos & Media Quality (macOS)`** 卡片：
+
+| 媒體 | 完整原始規格 | 非原始規格（快取／串流） | 對應設定（`config/settings.json`） |
+| :--- | :--- | :--- | :--- |
+| **照片** | **`ORIGINAL`**（本機原檔或完成 Stage 2 下載，含完整 EXIF / Gain Map） | **`CACHED`**（開啟僅快取模式或下載失敗；Stage 2 下載中暫顯 **`LOADING`**） | `photo_frame.prefer_local_cloud_assets`（預設 `false`） |
+| **影片** | **`ORIGINAL`**（本機原檔或完成 iCloud 原檔下載；HDR 螢幕原生 HDR＋無縫循環） | **`STREAM`**（預設 720p 串流代理，固定 `.standard` SDR 單播＋`Replay`；下載原檔中顯 **`DL xx%`** 且換頁即取消） | `photo_frame.icloud_video_mode`（`"stream"` 預設 ｜ `"original"`） |
+
+> 逐螢幕動態範圍閘門（`DynamicRangePolicy`）：凡 SDR 螢幕（`!displayHDRActive`）、勾選 `sdr_compatibility_mode`、或播放 720p 串流代理時皆強制 `.standard`，避免 `CALayer.preferredDynamicRange != .standard` 停用系統正常 SDR tone mapping。
+
 ## 建置、驗證與啟動
 
 ```bash
