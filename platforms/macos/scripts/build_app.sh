@@ -7,11 +7,20 @@ REPO_ROOT="$(cd "$MAC_DIR/../.." && pwd)"
 APP_DIR="$MAC_DIR/build/LuminaDesk.app"
 CONTENTS="$APP_DIR/Contents"
 
+SWIFT="${SWIFT:-$(command -v swift || true)}"
+if [[ -z "$SWIFT" && -x "/Library/Developer/CommandLineTools/usr/bin/swift" ]]; then
+  SWIFT="/Library/Developer/CommandLineTools/usr/bin/swift"
+fi
+if [[ -z "$SWIFT" || ! -x "$SWIFT" ]]; then
+  echo "ERROR: swift toolchain not found. Install Xcode or run 'xcode-select --install'." >&2
+  exit 1
+fi
+
 echo "== Building LuminaDesk (release) =="
 cd "$MAC_DIR"
-/Library/Developer/CommandLineTools/usr/bin/swift build -c release
+"$SWIFT" build -c release
 
-BIN_PATH="$(/Library/Developer/CommandLineTools/usr/bin/swift build -c release --show-bin-path)/LuminaDesk"
+BIN_PATH="$("$SWIFT" build -c release --show-bin-path)/LuminaDesk"
 if [[ ! -x "$BIN_PATH" ]]; then
   echo "ERROR: Built binary not found at $BIN_PATH" >&2
   exit 1
@@ -26,6 +35,7 @@ cp "$REPO_ROOT/assets/shaders/luminadesk.metal" "$CONTENTS/Resources/luminadesk.
 cp "$REPO_ROOT/assets/fonts/"*.ttf "$CONTENTS/Resources/fonts/"
 cp "$REPO_ROOT/assets/demo/photos/"* "$CONTENTS/Resources/demo/photos/"
 
+# Pre-1.0 local build metadata; 1.0.0 is reserved for the formal packaged release
 cat > "$CONTENTS/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -38,9 +48,9 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
     <key>CFBundleIdentifier</key>
     <string>com.luminadesk.macos</string>
     <key>CFBundleVersion</key>
-    <string>4.0.0</string>
+    <string>0.1.0</string>
     <key>CFBundleShortVersionString</key>
-    <string>4.0.0</string>
+    <string>0.1.0</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleExecutable</key>

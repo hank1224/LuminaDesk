@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""LuminaDesk v3 — Multi-Monitor Windows 11 16-bit HDR & Apple Liquid Glass Engine.
+"""LuminaDesk — Multi-Monitor Windows 11 16-bit HDR & Apple Liquid Glass Engine.
 
 Features:
 - 100% Smart App Control / Device Guard compliant (official PSF-signed Python 3.12 +
@@ -2004,7 +2004,7 @@ def run_app(windowed: bool = False, inspect: bool = False, no_bg_threads: bool =
     cache = col.default_cache_dir()
     cache.mkdir(parents=True, exist_ok=True)
     _configure_logging(cache, console=inspect)
-    LOG.info("Starting LuminaDesk v3 (windowed=%s inspect=%s)", windowed, inspect)
+    LOG.info("Starting LuminaDesk (windowed=%s inspect=%s)", windowed, inspect)
 
     if not windowed and not inspect:
         wait_for_desktop_ready(timeout=30.0)
@@ -2091,7 +2091,7 @@ def run_app(windowed: bool = False, inspect: bool = False, no_bg_threads: bool =
         uFlags=0x07,
         uCallbackMessage=WM_TRAY_ICON,
         hIcon=u32.LoadIconW(None, ctypes.c_void_p(32512)),
-        szTip="LuminaDesk v3 — Right-click for Menu / Double-click for Settings",
+        szTip="LuminaDesk — Right-click for Menu / Double-click for Settings",
     )
     tray_added = bool(shell32.Shell_NotifyIconW(0, ctypes.byref(nid)))
 
@@ -2675,7 +2675,7 @@ def run_app(windowed: bool = False, inspect: bool = False, no_bg_threads: bool =
 
 
 def main() -> int:
-    p = argparse.ArgumentParser(description="LuminaDesk v3 — Multi-Monitor Apple Liquid Glass Desktop")
+    p = argparse.ArgumentParser(description="LuminaDesk — Multi-Monitor Apple Liquid Glass Desktop")
     p.add_argument("--windowed", action="store_true")
     p.add_argument("--inspect", action="store_true")
     p.add_argument("--no-bg-threads", action="store_true")

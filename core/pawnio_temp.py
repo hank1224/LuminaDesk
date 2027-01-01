@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PawnIO AMD Family 17h (Ryzen 9 3900X) Tctl Temperature Reader.
+"""PawnIO AMD Family 17h (Zen / Zen 2) Tctl Temperature Reader.
 
 Uses the official Microsoft WHQL-signed PawnIO driver + PawnIOLib.dll and the
 officially signed AMDFamily17.bin module to read SMN register 0x59800

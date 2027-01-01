@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""LuminaDesk v3 Windows End-to-End Multi-Monitor Pipeline & GPU Verification."""
+"""LuminaDesk Windows End-to-End Multi-Monitor Pipeline & GPU Verification."""
 from __future__ import annotations
 
 import json
@@ -18,7 +18,7 @@ import photoframe_win as pf  # noqa: E402
 def main() -> int:
     cache = col.default_cache_dir()
     cache.mkdir(parents=True, exist_ok=True)
-    print(f"=== LuminaDesk v3 Multi-Monitor Verification ({ROOT}) ===")
+    print(f"=== LuminaDesk Multi-Monitor Verification ({ROOT}) ===")
 
     # 1. Telemetry collector
     t0 = time.perf_counter()

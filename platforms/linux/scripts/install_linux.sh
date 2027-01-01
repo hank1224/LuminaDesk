@@ -10,12 +10,10 @@ UNIT_DIR="${HOME}/.config/systemd/user"
 CONF_DIR="${HOME}/.config/luminadesk"
 
 ENABLE_AUTOSTART=1
-DISABLE_GRAFFIAS=0
 
 for arg in "$@"; do
     case "$arg" in
         --no-autostart) ENABLE_AUTOSTART=0 ;;
-        --disable-graffias) DISABLE_GRAFFIAS=1 ;;
         *) echo "Unknown option: $arg" >&2; exit 2 ;;
     esac
 done
@@ -36,6 +34,14 @@ python3 -c "import PIL, gi; gi.require_version('Gtk', '4.0'); gi.require_version
     echo "On Ubuntu/Debian: sudo apt install python3-pil python3-gi gir1.2-gtk-4.0 gir1.2-adw-1" >&2
     exit 1
 }
+
+if ! command -v playerctl >/dev/null 2>&1; then
+    echo "WARNING: 'playerctl' not found; Now Playing music telemetry will be disabled until installed." >&2
+fi
+
+if ! python3 -c "import ctypes; ctypes.CDLL('libheif.so.1')" >/dev/null 2>&1; then
+    echo "WARNING: 'libheif.so.1' not found; Apple HEIC / HDR Gain Map decoding requires libheif1." >&2
+fi
 
 # 2. Record repo root marker for GNOME Shell extension
 mkdir -p "${CONF_DIR}"
@@ -93,15 +99,6 @@ WantedBy=graphical-session.target
 EOF
 
 systemctl --user daemon-reload
-
-if [[ "${DISABLE_GRAFFIAS}" -eq 1 ]]; then
-    echo "Stopping & disabling legacy Graffias 2.0 services (backup kept untouched)..."
-    systemctl --user stop graffias-collector.service graffias-photoframe.service 2>/dev/null || true
-    systemctl --user disable graffias-collector.service graffias-photoframe.service 2>/dev/null || true
-    if command -v gnome-extensions >/dev/null 2>&1; then
-        gnome-extensions disable graffias-wayland@local 2>/dev/null || true
-    fi
-fi
 
 if [[ "${ENABLE_AUTOSTART}" -eq 1 ]]; then
     systemctl --user enable luminadesk-collector.service luminadesk-gallery.service

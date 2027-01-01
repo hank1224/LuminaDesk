@@ -1,4 +1,4 @@
-"""Automated tests for LuminaDesk v3 (multi-monitor, PawnIO decoding, CPU clock, HLSL shaders, HUD)."""
+"""Automated tests for LuminaDesk (multi-monitor, PawnIO decoding, CPU clock, HLSL shaders, HUD)."""
 from __future__ import annotations
 
 import ctypes

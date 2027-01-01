@@ -22,7 +22,7 @@
 | :--- | :--- | :---: |
 | `scripts\start_luminadesk.ps1` | 啟動／重啟 LuminaDesk 背景常駐 | 一般使用者 |
 | `scripts\install_autostart.ps1` | 寫入 `HKCU\...\Run\LuminaDesk` 開機自啟動 | 一般使用者 |
-| `scripts\setup_pawnio_and_cleanup.ps1` | 安裝 WHQL 簽章 PawnIO 並註冊靜默系統感測器工作 | 系統管理員（僅需一次） |
+| `scripts\setup_pawnio.ps1` | 安裝 WHQL 簽章 PawnIO 並註冊靜默系統感測器工作（AMD Family 17h，選配） | 系統管理員（僅需一次） |
 | `scripts\verify_visual_win.py` | 端對端遙測、雙螢幕版面與 GPU Backbuffer 截圖自檢 | 一般使用者 |
 | `scripts\record_demo_gif.py` | 使用公開示範圖庫錄製 GPU 動畫 GIF 與預覽圖 | 一般使用者 |
 

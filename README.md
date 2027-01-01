@@ -141,4 +141,4 @@ LuminaDesk 採用 **「演算法與契約共核 ＋ 各平台原生 GPU 渲染�
 
 ## 📄 授權條款
 
-採用 [MIT License](LICENSE) 開源釋出。
+採用 [MIT License](LICENSE) 開源釋出；隨附之第三方字型與選配模組授權請見 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)。

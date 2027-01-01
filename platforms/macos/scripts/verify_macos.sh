@@ -3,7 +3,14 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 MAC_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-SWIFT="/Library/Developer/CommandLineTools/usr/bin/swift"
+SWIFT="${SWIFT:-$(command -v swift || true)}"
+if [[ -z "$SWIFT" && -x "/Library/Developer/CommandLineTools/usr/bin/swift" ]]; then
+  SWIFT="/Library/Developer/CommandLineTools/usr/bin/swift"
+fi
+if [[ -z "$SWIFT" || ! -x "$SWIFT" ]]; then
+  echo "ERROR: swift toolchain not found. Install Xcode or run 'xcode-select --install'." >&2
+  exit 1
+fi
 
 cd "$MAC_DIR"
 echo "== Step 1: Swift unit tests =="

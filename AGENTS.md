@@ -12,7 +12,7 @@
    - **ALWAYS** use the official PSF-signed **Python 3.12** installer from python.org (`py -3.12 -m venv .venv`).
 2. **Anti-Cheat & Driver Safety**:
    - **NEVER** install or load `WinRing0` (conflicts with Riot Vanguard / EAC and triggers Defender).
-   - For AMD Ryzen real CPU temperature (`Tctl`), use **ONLY** Microsoft WHQL-signed **PawnIO** (`scripts/setup_pawnio_and_cleanup.ps1 -SkipUninstall`), which runs cleanly under a SYSTEM Scheduled Task without UAC popups or 12-hour limits.
+   - For AMD Ryzen real CPU temperature (`Tctl`), use **ONLY** Microsoft WHQL-signed **PawnIO** (`scripts/setup_pawnio.ps1`), which runs cleanly under a SYSTEM Scheduled Task without UAC popups or 12-hour limits.
    - Without PawnIO, LuminaDesk natively displays driverless CPU clock speed (`GHz`) via `powrprof.dll` — never block installation on driver setup.
 3. **Privacy & Git Hygiene**:
    - **NEVER** commit `config/settings.json`, `config/api_keys.json`, personal photo paths, personal GPS coordinates, or screenshots containing user photos.
@@ -46,7 +46,10 @@ py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install --upgrade pip
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
-Required packages (`requirements.txt`): `pillow`, `pillow-heif`, `pytest`.
+Runtime packages (`requirements.txt`): `pillow`, `pillow-heif`. For running automated tests (`pytest`), install `requirements-dev.txt`:
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+```
 
 ### Step 3 — Discover User's Photo Folder & Personalize `config/settings.json`
 1. Copy the template if `config/settings.json` does not exist yet:
@@ -89,7 +92,7 @@ Inform the user that they can double-click or right-click the **LuminaDesk** sys
 ### Step 6 — Optional Enhancements
 - **AMD Ryzen Real CPU Temperature (`Tctl`)**: Have the user run ONCE in an **Administrator PowerShell**:
   ```powershell
-  powershell -ExecutionPolicy Bypass -File .\scripts\setup_pawnio_and_cleanup.ps1 -SkipUninstall
+  powershell -ExecutionPolicy Bypass -File .\scripts\setup_pawnio.ps1
   ```
 - **10-bit HLG / Dolby Vision HDR Video Tonemapping**: Native Windows Media Foundation (`video_win.py`) already plays `.MOV` / `.MP4` with zero external tools. For 10-bit HDR video tonemapping, optionally install FFmpeg in a **non-admin** PowerShell:
   ```powershell

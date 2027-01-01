@@ -395,7 +395,7 @@ _HWINFO_HDR_SIZE = struct.calcsize(_HWINFO_HDR_FMT)
 
 
 class CPUTemperature:
-    """Reads AMD Ryzen 9 3900X CPU temperature safely (NEVER WinRing0).
+    """Reads AMD Family 17h CPU temperature safely (NEVER WinRing0).
 
     Priority:
       1. PawnIO direct (PawnIOLib.dll + AMDFamily17.bin, WHQL signed, no 12h limit)
