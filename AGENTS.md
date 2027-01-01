@@ -1,7 +1,8 @@
 # AGENTS.md — LuminaDesk Automated Setup & Operations Runbook
 
 > **Audience**: AI Coding Agents (Antigravity, Claude Code, Cursor, Codex, Gemini CLI).  
-> Human users are directed to [README.md](README.md). Follow this runbook step-by-step when asked to install, configure, troubleshoot, or verify **LuminaDesk**.
+> Human users are directed to [README.md](README.md). Follow this runbook step-by-step when asked to install, configure, troubleshoot, or verify **LuminaDesk**.  
+> **v2.0 Branch Notice (`v2-dev`)**: You are on the isolated **v2.0 development branch**. Before making any architectural or widget-system changes, strictly read [docs/specs/v2-modular-widgets.md](docs/specs/v2-modular-widgets.md) and [docs/development-workflow.md](docs/development-workflow.md). Never merge `v2-dev` into `main` (v1.0 track) prematurely.
 
 ---
 
