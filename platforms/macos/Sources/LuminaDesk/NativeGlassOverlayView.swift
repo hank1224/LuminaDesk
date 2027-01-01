@@ -14,7 +14,9 @@ import LuminaDeskCore
 @MainActor
 public final class NativeGlassOverlayView: NSView {
     public static var isSupported: Bool {
+        #if HAS_MACOS_26_SDK
         if #available(macOS 26.0, *) { return true }
+        #endif
         return false
     }
 

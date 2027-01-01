@@ -267,6 +267,8 @@ public struct AppSettings: Codable, Sendable {
         public var videoProbability: Double = 0.22
         public var maxVideoDurationSeconds: Double = 600 // 10 minutes
         public var preferLocalCloudAssets: Bool = false
+        /// macOS iCloud video playback mode: "stream" (fast 720p preview, plays once) or "original" (download full original, loops locally)
+        public var icloudVideoMode: String = "stream"
         /// Opt-in for Mac mini / uncalibrated external SDR monitors (default OFF: native Apple EDR)
         public var sdrCompatibilityMode: Bool = false
         /// Allow clicking photo cards above Finder's desktop icon layer (default ON; turn OFF if icons sit under cards)
@@ -290,6 +292,7 @@ public struct AppSettings: Codable, Sendable {
             case videoProbability = "video_probability"
             case maxVideoDurationSeconds = "max_video_duration_seconds"
             case preferLocalCloudAssets = "prefer_local_cloud_assets"
+            case icloudVideoMode = "icloud_video_mode"
             case sdrCompatibilityMode = "sdr_compatibility_mode"
             case allowCardClicks = "allow_card_clicks"
             case boomerangEnabled = "boomerang_enabled"
@@ -315,6 +318,7 @@ public struct AppSettings: Codable, Sendable {
             self.videoProbability = try c.decodeIfPresent(Double.self, forKey: .videoProbability) ?? 0.22
             self.maxVideoDurationSeconds = try c.decodeIfPresent(Double.self, forKey: .maxVideoDurationSeconds) ?? 600
             self.preferLocalCloudAssets = try c.decodeIfPresent(Bool.self, forKey: .preferLocalCloudAssets) ?? false
+            self.icloudVideoMode = try c.decodeIfPresent(String.self, forKey: .icloudVideoMode) ?? "stream"
             self.sdrCompatibilityMode = try c.decodeIfPresent(Bool.self, forKey: .sdrCompatibilityMode) ?? false
             self.allowCardClicks = try c.decodeIfPresent(Bool.self, forKey: .allowCardClicks) ?? true
             self.boomerangEnabled = try c.decodeIfPresent(Bool.self, forKey: .boomerangEnabled) ?? true
@@ -811,6 +815,10 @@ public struct FrameItemContract: Codable, Sendable {
     public var device: String?
     public var specs: String?
     public var fileSize: String?
+    /// Optional macOS quality indicator: "original" | "cached" | "stream" | "loading"
+    public var mediaQuality: String?
+    /// Optional live iCloud download progress percentage (0...100) while mediaQuality == "loading"
+    public var downloadProgress: Int?
 
     enum CodingKeys: String, CodingKey {
         case kind, colorspace, boomerang, time, date, weekday, location, resolution, megapixels, format, device, specs
@@ -821,6 +829,8 @@ public struct FrameItemContract: Codable, Sendable {
         case hasAudio = "has_audio"
         case takenTs = "taken_ts"
         case fileSize = "file_size"
+        case mediaQuality = "media_quality"
+        case downloadProgress = "download_progress"
     }
 
     public init(
@@ -842,7 +852,9 @@ public struct FrameItemContract: Codable, Sendable {
         format: String? = nil,
         device: String? = nil,
         specs: String? = nil,
-        fileSize: String? = nil
+        fileSize: String? = nil,
+        mediaQuality: String? = nil,
+        downloadProgress: Int? = nil
     ) {
         self.kind = kind
         self.slotPhys = slotPhys
@@ -863,6 +875,8 @@ public struct FrameItemContract: Codable, Sendable {
         self.device = device
         self.specs = specs
         self.fileSize = fileSize
+        self.mediaQuality = mediaQuality
+        self.downloadProgress = downloadProgress
     }
 }
 

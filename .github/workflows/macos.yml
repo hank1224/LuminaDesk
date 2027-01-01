@@ -1,0 +1,44 @@
+name: macOS Build & Test
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "platforms/macos/**"
+      - "assets/shaders/luminadesk.metal"
+      - "assets/fonts/**"
+      - "docs/hdr-sdr-spec.md"
+      - ".github/workflows/macos.yml"
+  pull_request:
+    paths:
+      - "platforms/macos/**"
+      - "assets/shaders/luminadesk.metal"
+      - "assets/fonts/**"
+      - "docs/hdr-sdr-spec.md"
+      - ".github/workflows/macos.yml"
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Print macOS toolchain & SDK environment
+        run: |
+          sw_vers
+          uname -m
+          xcrun --show-sdk-version
+          swift --version
+
+      - name: Run Swift unit tests
+        working-directory: platforms/macos
+        run: swift test
+
+      - name: Build release .app bundle
+        run: bash platforms/macos/scripts/build_app.sh
+
+      - name: Verify legacy macOS 15 SDK compile-time fallback
+        working-directory: platforms/macos
+        run: LUMINADESK_FORCE_SDK_MAJOR=15 swift build

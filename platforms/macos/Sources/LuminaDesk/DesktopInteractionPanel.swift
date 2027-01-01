@@ -182,6 +182,7 @@ public final class DesktopInteractionPanel {
         }
 
         // 1. Native Interactive Glass HUD Cards (ALL 8 cards at desktopIconWindow + 1!)
+        #if HAS_MACOS_26_SDK
         if showGlassHUD, #available(macOS 26.0, *) {
             let hx = hudRectPhys.minX, hy = hudRectPhys.minY
             let sx = hudRectPhys.width / HUDLayout.designW
@@ -245,10 +246,12 @@ public final class DesktopInteractionPanel {
 
                     gv = NSGlassEffectView(frame: root.bounds)
                     gv.autoresizingMask = [.width, .height]
+                    #if HAS_MACOS_27_SDK
                     if #available(macOS 27.0, *) {
                         // ALL 8 HUD cards receive authentic OS-driven macOS 27 hover glow & press bounce!
                         gv.effectIsInteractive = true
                     }
+                    #endif
                     content = GlassCardContentView(frame: gv.bounds, cardID: def.id)
                     content.autoresizingMask = [.width, .height]
                     gv.contentView = content
@@ -294,6 +297,14 @@ public final class DesktopInteractionPanel {
             glassContents.removeAll()
             glassRectsNorm.removeAll()
         }
+        #else
+        for p in glassPanels.values { p.close() }
+        glassPanels.removeAll()
+        glassViews.removeAll()
+        glassBackdrops.removeAll()
+        glassContents.removeAll()
+        glassRectsNorm.removeAll()
+        #endif
 
         // 2. Hit Panels (buttons only when Metal glass is used; photo cards when includeCards is ON)
         var desiredHits: [(id: String, frame: CGRect)] = []
@@ -367,6 +378,7 @@ public final class DesktopInteractionPanel {
         hasAudibleMedia: Bool,
         streamEnded: Bool
     ) {
+        #if HAS_MACOS_26_SDK
         guard usingNativeGlassPanels, #available(macOS 26.0, *) else { return }
         let darkMode = (theme?.mode.lowercased() ?? "dark") != "light"
         let styleKey = settings.glass.style.lowercased()
@@ -416,6 +428,7 @@ public final class DesktopInteractionPanel {
             gv.tintColor = tint
             gv.alphaValue = alpha
         }
+        #endif
     }
 
     public func updateGlassBackdrop(_ compositedWash: CGImage?) {

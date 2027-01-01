@@ -63,6 +63,7 @@ final class MonitorSurface {
     var needsRedraw: Bool = true
     var covered: Bool = false
     var deferredItems: ([LoadedMediaItem], [MediaEntry])?
+    var cloudVideoTask: Task<Void, Never>?
 
     var hasVideoCard: Bool {
         return curItems.contains { $0.kind == "video" }
@@ -82,6 +83,8 @@ final class MonitorSurface {
     }
 
     func teardown() {
+        cloudVideoTask?.cancel()
+        cloudVideoTask = nil
         mediaWallView?.clearAll()
         interactionPanel.close()
         window?.close()
@@ -210,6 +213,8 @@ public final class DesktopHostController: NSObject {
             || next.photoFrame.sourceDir != settings.photoFrame.sourceDir
             || next.photoFrame.includeVideos != settings.photoFrame.includeVideos
             || next.photoFrame.maxVideoDurationSeconds != settings.photoFrame.maxVideoDurationSeconds
+        let cloudQualityChanged = next.photoFrame.preferLocalCloudAssets != settings.photoFrame.preferLocalCloudAssets
+            || next.photoFrame.icloudVideoMode != settings.photoFrame.icloudVideoMode
         self.settings = next
         collector.updateSettings(next)
 
@@ -270,6 +275,8 @@ public final class DesktopHostController: NSObject {
         }
         if reloadMedia || srcChanged {
             reloadLibraryAndFrame(immediate: false)
+        } else if cloudQualityChanged {
+            advanceAllFrames(immediate: false)
         } else {
             refreshAllHUDs()
         }
@@ -452,6 +459,7 @@ public final class DesktopHostController: NSObject {
            let existing = surface.renderer,
            targetSize == surface.lastDrawableSize,
            surface.lastHDRFlag == enableHDR {
+            surface.mediaWallView?.setDisplayHDRActive(enableHDR)
             let delta = abs(maxEDR - surface.headroom)
             surface.headroom = enableHDR ? max(1.0, maxEDR) : 1.0
             existing.updateHeadroom(surface.headroom)
@@ -475,6 +483,7 @@ public final class DesktopHostController: NSObject {
         surface.headroom = enableHDR ? max(1.0, maxEDR) : 1.0
         surface.lastDrawableSize = targetSize
         surface.lastHDRFlag = enableHDR
+        surface.mediaWallView?.setDisplayHDRActive(enableHDR)
 
         view.metalLayer.wantsExtendedDynamicRangeContent = enableHDR
         view.metalLayer.pixelFormat = enableHDR ? .rgba16Float : .bgra8Unorm
@@ -905,6 +914,8 @@ public final class DesktopHostController: NSObject {
         )
         try? LuminaPaths.atomicWriteJSON(frame, to: LuminaPaths.cacheDirectory().appendingPathComponent("frame_\(monitorID).json"))
 
+        surface.cloudVideoTask?.cancel()
+        surface.cloudVideoTask = nil
         surface.frameGeneration += 1
         let gen = surface.frameGeneration
         surface.curFrame = frame
@@ -954,12 +965,23 @@ public final class DesktopHostController: NSObject {
             backingScale: scale,
             accentHex: frame.theme.accent,
             sdrCompatibilityMode: settingsSnap.photoFrame.sdrCompatibilityMode,
+            displayHDRActive: surface.hdrActive,
             muted: videoMuted,
             crossfadeMs: settingsSnap.photoFrame.crossfadeMs,
             immediate: immediate,
             selectedIdx: selIdx,
             allowVideoPlayback: allowVideoPlayback
         )
+        if allowVideoPlayback, let localVid = orderedItems.first(where: { $0.kind == "video" && ($0.videoAsset != nil || $0.videoPlayerItem != nil) }) {
+            let drLevel = DynamicRangePolicy.level(
+                sdrCompatibilityMode: settingsSnap.photoFrame.sdrCompatibilityMode,
+                displayHDRActive: surface.hdrActive,
+                totalCards: orderedItems.count,
+                isVideo: true,
+                isOriginalQuality: localVid.mediaQuality == "original"
+            )
+            logLine("[Video] \(monitorID) quality=\(localVid.mediaQuality) \(localVid.trackDebugInfo ?? "codec=?") displayHDR=\(surface.hdrActive) layerDR=\(drLevel)")
+        }
         enforceSingleVideoPlayer()
         updateNativeGlassLayout(for: surface)
         updateInteractionRegions(for: surface)
@@ -978,18 +1000,26 @@ public final class DesktopHostController: NSObject {
         surface.needsRedraw = true
         onStatusChanged?()
 
-        // Stage 2 (Non-blocking): upgrade already-local photos to native ImageIO HDR Gain Map + full EXIF
+        // Stage 2 (Non-blocking): upgrade photos to native ImageIO HDR Gain Map + full EXIF
         if !settingsSnap.photoFrame.sdrCompatibilityMode {
             let allowNet = !settingsSnap.photoFrame.preferLocalCloudAssets
             for (idx, item) in orderedItems.enumerated() where item.needsHDRUpgrade {
                 guard let match = picks.first(where: { $0.id == item.id }) else { continue }
                 Task.detached(priority: .utility) { [weak self, weak surface] in
-                    guard let self, let surface,
-                          let upg = await lib.loadHDRAndMetadataUpgrade(for: match, maxDimension: 2200, allowNetwork: allowNet) else {
-                        return
-                    }
+                    guard let self, let surface else { return }
+                    let upg = await lib.loadHDRAndMetadataUpgrade(for: match, maxDimension: 2200, allowNetwork: allowNet)
                     await MainActor.run {
                         guard surface.frameGeneration == gen else { return }
+                        guard let upg else {
+                            if var f = surface.curFrame, idx < f.items.count, f.items[idx].mediaQuality == "loading" {
+                                f.items[idx].mediaQuality = "cached"
+                                f.items[idx].device = f.items[idx].device ?? "iCloud Cache"
+                                surface.curFrame = f
+                                try? LuminaPaths.atomicWriteJSON(f, to: LuminaPaths.cacheDirectory().appendingPathComponent("frame_\(monitorID).json"))
+                                self.refreshAllHUDs()
+                            }
+                            return
+                        }
                         if upg.hasGainMap, let hdrCG = upg.hdrCGImage {
                             surface.mediaWallView?.upgradePhoto(itemID: item.id, hdrCGImage: hdrCG)
                         }
@@ -998,6 +1028,8 @@ public final class DesktopHostController: NSObject {
                             f.items[idx].sourceIsHDR = upg.hasGainMap
                             f.items[idx].hasGainMap = upg.hasGainMap
                             f.items[idx].colorspace = upg.isP3 ? "display_p3" : "srgb"
+                            f.items[idx].mediaQuality = "original"
+                            f.items[idx].downloadProgress = nil
                             if let fmt = upg.formatText { f.items[idx].format = fmt }
                             if let dev = upg.deviceText { f.items[idx].device = dev }
                             if let sp = upg.specsText { f.items[idx].specs = sp }
@@ -1011,31 +1043,68 @@ public final class DesktopHostController: NSObject {
             }
         }
 
-        // Poster-first async 720p streaming attach for iCloud-only videos (plays once -> Replay button!)
+        // Poster-first async cloud video attach (720p stream OR full original download with cancellation & progress)
         if allowVideoPlayback {
-            for (idx, item) in orderedItems.enumerated() where item.kind == "video" && item.videoAsset == nil && item.videoPlayerItem == nil {
-                guard let match = picks.first(where: { $0.id == item.id }) else { continue }
-                Task.detached(priority: .userInitiated) { [weak self, weak surface] in
-                    guard let self, let surface,
-                          let stream = await lib.loadStreamingPlayerItem(for: match, settings: settingsSnap) else {
-                        return
+            let vidMode = settingsSnap.photoFrame.icloudVideoMode
+            if let (idx, item) = orderedItems.enumerated().first(where: { $0.element.kind == "video" && $0.element.videoAsset == nil && $0.element.videoPlayerItem == nil }),
+               let match = picks.first(where: { $0.id == item.id }) {
+                surface.cloudVideoTask = Task.detached(priority: .userInitiated) { [weak self, weak surface] in
+                    guard let self, let surface else { return }
+                    let stream = await lib.loadCloudVideoPlayerItem(
+                        for: match,
+                        mode: vidMode,
+                        settings: settingsSnap
+                    ) { [weak self, weak surface] pct in
+                        Task { @MainActor in
+                            guard let self, let surface, surface.frameGeneration == gen else { return }
+                            if var f = surface.curFrame, idx < f.items.count, f.items[idx].mediaQuality == "loading" {
+                                f.items[idx].downloadProgress = pct
+                                surface.curFrame = f
+                                self.refreshAllHUDs()
+                            }
+                        }
                     }
+                    if Task.isCancelled { return }
                     await MainActor.run {
                         guard surface.frameGeneration == gen, surface.activeVideoID == item.id else { return }
-                        surface.mediaWallView?.attachStreamingVideo(
+                        guard let stream else {
+                            self.logLine("[Video] \(monitorID) iCloud \(vidMode) video fetch failed/unavailable; staying on poster")
+                            if var f = surface.curFrame, idx < f.items.count {
+                                f.items[idx].mediaQuality = "cached"
+                                f.items[idx].downloadProgress = nil
+                                f.items[idx].device = "Video Preview (Unavailable)"
+                                surface.curFrame = f
+                                try? LuminaPaths.atomicWriteJSON(f, to: LuminaPaths.cacheDirectory().appendingPathComponent("frame_\(monitorID).json"))
+                                self.refreshAllHUDs()
+                            }
+                            return
+                        }
+                        let drName = surface.mediaWallView?.attachStreamingVideo(
                             itemID: item.id,
                             playerItem: stream.playerItem,
-                            isLocal: false,
+                            isLocal: stream.isOriginal,
+                            isOriginalQuality: stream.isOriginal,
                             muted: self.videoMuted
-                        )
+                        ) ?? "?"
                         if var f = surface.curFrame, idx < f.items.count {
                             f.items[idx].hasAudio = stream.hasAudio
                             f.items[idx].boomerang = stream.boomerang
                             f.items[idx].sourceIsHDR = stream.sourceIsHDR
-                            f.items[idx].device = stream.sourceIsHDR ? "HDR Stream (720p)" : "Video Stream (720p)"
+                            f.items[idx].downloadProgress = nil
+                            if let res = stream.resolutionText {
+                                f.items[idx].resolution = res
+                            }
+                            if stream.isOriginal {
+                                f.items[idx].mediaQuality = "original"
+                                f.items[idx].device = stream.sourceIsHDR ? "Original HDR Video" : "Original Video"
+                            } else {
+                                f.items[idx].mediaQuality = "stream"
+                                f.items[idx].device = stream.sourceIsHDR ? "iCloud 720p Stream (HDR→SDR)" : "iCloud 720p Stream"
+                            }
                             surface.curFrame = f
                             try? LuminaPaths.atomicWriteJSON(f, to: LuminaPaths.cacheDirectory().appendingPathComponent("frame_\(monitorID).json"))
                         }
+                        self.logLine("[Video] \(monitorID) quality=\(stream.isOriginal ? "original" : "stream") \(stream.trackDebugInfo) displayHDR=\(surface.hdrActive) layerDR=\(drName)")
                         surface.hasAudibleMedia = surface.curFrame?.items.contains(where: { $0.kind == "video" && $0.hasAudio && !$0.boomerang }) ?? false
                         self.refreshAllHUDs()
                         self.onStatusChanged?()

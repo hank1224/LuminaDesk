@@ -182,6 +182,7 @@ import CoreGraphics
         #expect(decoded.photoFrame.maxVideoDurationSeconds == 600)
         #expect(decoded.photoFrame.intervalSeconds == 600)
         #expect(decoded.photoFrame.preferLocalCloudAssets == false)
+        #expect(decoded.photoFrame.icloudVideoMode == "stream")
         #expect(decoded.photoFrame.sdrCompatibilityMode == false)
         #expect(decoded.photoFrame.allowCardClicks == true)
     }
@@ -217,5 +218,100 @@ import CoreGraphics
         var total = 0
         for await c in group { total += c }
         #expect(total == 8 * 150)
+    }
+}
+
+@Test func testMediaQualityBadgeFourStatesAndProgress() {
+    // 1. Photo full original
+    #expect(MediaQualityBadgePolicy.badge(kind: "photo", mediaQuality: "original") == .init(text: "ORIGINAL", accent: false))
+    // 2. Photo cached proxy (+ transient loading state)
+    #expect(MediaQualityBadgePolicy.badge(kind: "photo", mediaQuality: "cached") == .init(text: "CACHED", accent: false))
+    #expect(MediaQualityBadgePolicy.badge(kind: "photo", mediaQuality: "loading") == .init(text: "LOADING", accent: false))
+    // 3. Video full original
+    #expect(MediaQualityBadgePolicy.badge(kind: "video", mediaQuality: "original") == .init(text: "ORIGINAL", accent: false))
+    // 4. Video iCloud stream (+ downloading original with progress)
+    #expect(MediaQualityBadgePolicy.badge(kind: "video", mediaQuality: "stream") == .init(text: "STREAM", accent: true))
+    #expect(MediaQualityBadgePolicy.badge(kind: "video", mediaQuality: "loading", downloadProgress: 45) == .init(text: "DL 45%", accent: true))
+    #expect(MediaQualityBadgePolicy.badge(kind: "video", mediaQuality: "loading", downloadProgress: nil) == .init(text: "LOADING", accent: true))
+    // Backward compatibility: omitted on Win/Linux frames
+    #expect(MediaQualityBadgePolicy.badge(kind: "photo", mediaQuality: nil) == nil)
+}
+
+@Test func testDynamicRangePolicyMatrix() {
+    // SDR display MUST always use .standard (even when sdrCompatibilityMode is false!)
+    #expect(DynamicRangePolicy.level(sdrCompatibilityMode: false, displayHDRActive: false, totalCards: 1, isVideo: false, isOriginalQuality: true) == .standard)
+    #expect(DynamicRangePolicy.level(sdrCompatibilityMode: false, displayHDRActive: false, totalCards: 1, isVideo: true, isOriginalQuality: true) == .standard)
+    #expect(DynamicRangePolicy.level(sdrCompatibilityMode: false, displayHDRActive: false, totalCards: 2, isVideo: true, isOriginalQuality: false) == .standard)
+
+    // Explicit SDR compatibility override always forces .standard
+    #expect(DynamicRangePolicy.level(sdrCompatibilityMode: true, displayHDRActive: true, totalCards: 1, isVideo: false, isOriginalQuality: true) == .standard)
+    #expect(DynamicRangePolicy.level(sdrCompatibilityMode: true, displayHDRActive: true, totalCards: 1, isVideo: true, isOriginalQuality: true) == .standard)
+
+    // iCloud 720p streaming proxy videos ALWAYS use .standard even on HDR displays
+    #expect(DynamicRangePolicy.level(sdrCompatibilityMode: false, displayHDRActive: true, totalCards: 1, isVideo: true, isOriginalQuality: false) == .standard)
+    #expect(DynamicRangePolicy.level(sdrCompatibilityMode: false, displayHDRActive: true, totalCards: 3, isVideo: true, isOriginalQuality: false) == .standard)
+
+    // Full-original photos & full-original videos on HDR displays: .high when solo, .constrainedHigh when multi-card
+    #expect(DynamicRangePolicy.level(sdrCompatibilityMode: false, displayHDRActive: true, totalCards: 1, isVideo: false, isOriginalQuality: true) == .high)
+    #expect(DynamicRangePolicy.level(sdrCompatibilityMode: false, displayHDRActive: true, totalCards: 2, isVideo: false, isOriginalQuality: true) == .constrainedHigh)
+    #expect(DynamicRangePolicy.level(sdrCompatibilityMode: false, displayHDRActive: true, totalCards: 1, isVideo: true, isOriginalQuality: true) == .high)
+    #expect(DynamicRangePolicy.level(sdrCompatibilityMode: false, displayHDRActive: true, totalCards: 2, isVideo: true, isOriginalQuality: true) == .constrainedHigh)
+}
+
+@Test func testFrameItemContractQualityOptionalCompatAndHudRender() throws {
+    // Legacy Win/Linux JSON without media_quality or download_progress must still decode cleanly
+    let legacyJSON = """
+    {
+      "kind": "photo",
+      "slot_phys": [100, 100, 800, 600],
+      "colorspace": "display_p3",
+      "is_hdr": true,
+      "source_is_hdr": true,
+      "has_gainmap": true,
+      "has_audio": false,
+      "boomerang": false,
+      "megapixels": "18 MP",
+      "format": "HEIC"
+    }
+    """.data(using: .utf8)!
+    let decoded = try JSONDecoder().decode(FrameItemContract.self, from: legacyJSON)
+    #expect(decoded.mediaQuality == nil)
+    #expect(decoded.downloadProgress == nil)
+
+    // Render HUD with ORIGINAL + HDR photo and STREAM / DL video badges without crashing
+    let renderer = HudCanvasRenderer()
+    let s = AppSettings()
+    let items: [FrameItemContract] = [
+        FrameItemContract(
+            kind: "photo", slotPhys: [0, 0, 800, 600], colorspace: "display_p3",
+            isHDR: true, sourceIsHDR: true, hasGainMap: true,
+            megapixels: "18 MP", format: "HEIC", device: "iPhone 17 Pro Max",
+            mediaQuality: "original"
+        ),
+        FrameItemContract(
+            kind: "video", slotPhys: [0, 0, 800, 600], colorspace: "srgb",
+            isHDR: false, sourceIsHDR: true, hasGainMap: false, hasAudio: true,
+            megapixels: "54.6s", format: "MOV", device: "iCloud 720p Stream (HDR→SDR)",
+            mediaQuality: "stream"
+        ),
+        FrameItemContract(
+            kind: "video", slotPhys: [0, 0, 800, 600], colorspace: "srgb",
+            isHDR: false, sourceIsHDR: false, hasGainMap: false, hasAudio: true,
+            megapixels: "24.0s", format: "MOV", device: "Downloading Original (iCloud)",
+            mediaQuality: "loading", downloadProgress: 65
+        ),
+    ]
+    let frame = FrameContract(
+        monitor: "DISPLAY1", layoutMode: "hud_and_gallery",
+        hudRect: [0, 0, 480, 944], galleryRect: [500, 0, 1400, 944],
+        gradient: GradientSpec(darkMode: true, sigma: 0.36, hudRightNorm: 0.28, fadeEndNorm: 0.40, scrimMaxAlpha: 0.25, anchors: []),
+        theme: ThemeSpec(), items: items
+    )
+    for idx in 0..<items.count {
+        let img = renderer.renderImage(
+            width: 480, height: 944, settings: s, state: nil, music: nil,
+            frame: frame, selectedIdx: idx, photoDisplayHDR: true
+        )
+        #expect(img != nil && img?.width == 480 && img?.height == 944)
     }
 }

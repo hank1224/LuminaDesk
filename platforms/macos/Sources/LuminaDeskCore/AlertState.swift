@@ -121,3 +121,75 @@ public enum VideoPlaybackPolicy {
         return .disabled
     }
 }
+
+// MARK: - Media Source Quality Badge Policy (4-State Original vs Cached / Stream)
+
+public enum MediaQualityBadgePolicy {
+    public struct Badge: Equatable, Sendable {
+        public let text: String
+        public let accent: Bool
+
+        public init(text: String, accent: Bool) {
+            self.text = text
+            self.accent = accent
+        }
+    }
+
+    /// Maps the 4 rendered media states (+ live iCloud fetch progress) to concise HUD badges:
+    ///   1. Photo (full original)        -> "ORIGINAL" (muted)
+    ///   2. Photo (screen-sized cache)   -> "CACHED"   (muted)  [while upgrading: "LOADING"]
+    ///   3. Video (full original)        -> "ORIGINAL" (muted)
+    ///   4. Video (iCloud 720p stream)   -> "STREAM"   (accent) [while downloading original: "DL xx%"]
+    public static func badge(
+        kind: String,
+        mediaQuality: String?,
+        downloadProgress: Int? = nil
+    ) -> Badge? {
+        guard let q = mediaQuality?.lowercased(), !q.isEmpty else { return nil }
+        let isVideo = (kind.lowercased() == "video")
+        switch q {
+        case "original":
+            return Badge(text: "ORIGINAL", accent: false)
+        case "cached":
+            return Badge(text: "CACHED", accent: false)
+        case "stream":
+            return Badge(text: "STREAM", accent: true)
+        case "loading":
+            if isVideo, let pct = downloadProgress, pct > 0, pct < 100 {
+                return Badge(text: "DL \(pct)%", accent: true)
+            }
+            return Badge(text: "LOADING", accent: isVideo)
+        default:
+            return nil
+        }
+    }
+}
+
+// MARK: - Per-Monitor Native Dynamic Range Policy
+
+public enum DynamicRangePolicy {
+    public enum Level: Equatable, Sendable {
+        case standard
+        case constrainedHigh
+        case high
+    }
+
+    /// Determines the safe AppKit / CoreAnimation dynamic range level:
+    /// - Always `.standard` when `sdrCompatibilityMode == true` OR the monitor is SDR (`!displayHDRActive`).
+    ///   (Per Apple CALayer.h, non-standard preferredDynamicRange skips normal SDR tonemapping.)
+    /// - iCloud 720p streaming proxy videos (`isVideo && !isOriginalQuality`) use `.standard` so
+    ///   server-transcoded proxies match the SDR poster cleanly without washed-out/clipped HDR.
+    /// - Full-original photos and full-original videos on HDR displays use `.high` (single card)
+    ///   or `.constrainedHigh` (multi-card frames so sibling HDR cards keep headroom).
+    public static func level(
+        sdrCompatibilityMode: Bool,
+        displayHDRActive: Bool,
+        totalCards: Int,
+        isVideo: Bool,
+        isOriginalQuality: Bool
+    ) -> Level {
+        if sdrCompatibilityMode || !displayHDRActive { return .standard }
+        if isVideo && !isOriginalQuality { return .standard }
+        return (totalCards > 1) ? .constrainedHigh : .high
+    }
+}

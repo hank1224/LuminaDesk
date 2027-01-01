@@ -41,6 +41,8 @@ public struct LoadedMediaItem: @unchecked Sendable {
     public let deviceText: String?
     public let specsText: String?
     public let fileSizeText: String?
+    public let mediaQuality: String // "original" | "cached" | "stream" | "loading"
+    public let trackDebugInfo: String?
 
     public func toContract(slotPhys: CGRect, displayLocation: String?) -> FrameItemContract {
         return FrameItemContract(
@@ -62,7 +64,9 @@ public struct LoadedMediaItem: @unchecked Sendable {
             format: formatText,
             device: deviceText,
             specs: specsText,
-            fileSize: fileSizeText
+            fileSize: fileSizeText,
+            mediaQuality: mediaQuality,
+            downloadProgress: nil
         )
     }
 }
@@ -470,9 +474,11 @@ public final class MediaLibrary: NSObject, PHPhotoLibraryChangeObserver, @unchec
             resolutionText: "\(origW) × \(origH)",
             megapixelsText: mpText,
             formatText: "HEIC",
-            deviceText: nil,
+            deviceText: allowStage2 ? nil : "iCloud Cache",
             specsText: nil,
-            fileSizeText: nil
+            fileSizeText: nil,
+            mediaQuality: allowStage2 ? "loading" : "cached",
+            trackDebugInfo: nil
         )
     }
 
@@ -697,14 +703,42 @@ public final class MediaLibrary: NSObject, PHPhotoLibraryChangeObserver, @unchec
             formatText: (formatHint?.isEmpty == false ? formatHint : "IMG"),
             deviceText: model,
             specsText: specParts.isEmpty ? nil : specParts.joined(separator: " · "),
-            fileSizeText: formatFileSize(sizeBytes)
+            fileSizeText: formatFileSize(sizeBytes),
+            mediaQuality: "original",
+            trackDebugInfo: nil
         )
     }
 
-    // MARK: - Streaming Video Loading (PhotoKit PlayerItem + Folder URL)
+    // MARK: - Streaming & Original Cloud Video Loading (PhotoKit PlayerItem + Folder URL)
 
     private struct UncheckedPlayerItemBox: @unchecked Sendable {
         let item: AVPlayerItem?
+    }
+
+    private final class PhotoRequestBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var reqID: PHImageRequestID = PHInvalidImageRequestID
+        private var cancelled = false
+
+        func setRequestID(_ id: PHImageRequestID) {
+            lock.lock()
+            reqID = id
+            let shouldCancel = cancelled
+            lock.unlock()
+            if shouldCancel && id != PHInvalidImageRequestID {
+                PHImageManager.default().cancelImageRequest(id)
+            }
+        }
+
+        func cancel() {
+            lock.lock()
+            cancelled = true
+            let id = reqID
+            lock.unlock()
+            if id != PHInvalidImageRequestID {
+                PHImageManager.default().cancelImageRequest(id)
+            }
+        }
     }
 
     public struct StreamingVideoResult: @unchecked Sendable {
@@ -712,50 +746,135 @@ public final class MediaLibrary: NSObject, PHPhotoLibraryChangeObserver, @unchec
         public let hasAudio: Bool
         public let boomerang: Bool
         public let sourceIsHDR: Bool
+        public let isOriginal: Bool
+        public let trackDebugInfo: String
+        public let resolutionText: String?
     }
 
-    /// Asynchronously fetches a progressive 720p streaming AVPlayerItem from iCloud Photos
-    /// (or local higher-quality asset if already cached) without blocking initial poster display.
-    public func loadStreamingPlayerItem(for entry: MediaEntry, settings: AppSettings) async -> StreamingVideoResult? {
+    private static func fourCCString(_ code: FourCharCode) -> String {
+        let bytes: [UInt8] = [
+            UInt8((code >> 24) & 0xff),
+            UInt8((code >> 16) & 0xff),
+            UInt8((code >> 8) & 0xff),
+            UInt8(code & 0xff),
+        ]
+        let s = String(bytes: bytes, encoding: .ascii) ?? "?"
+        return s.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func inspectVideoTrack(_ track: AVAssetTrack?) async -> (isHDR: Bool, debug: String, width: Int?, height: Int?) {
+        guard let vt = track else {
+            return (false, "codec=none", nil, nil)
+        }
+        var w: Int?
+        var h: Int?
+        if let ns = try? await vt.load(.naturalSize), let tf = try? await vt.load(.preferredTransform) {
+            let sz = ns.applying(tf)
+            w = max(1, Int(abs(sz.width).rounded()))
+            h = max(1, Int(abs(sz.height).rounded()))
+        }
+        var isHDR = false
+        var codec = "?"
+        var primaries = "none"
+        var transfer = "none"
+        var matrix = "none"
+        if let descs = try? await vt.load(.formatDescriptions), let d = descs.first {
+            codec = fourCCString(CMFormatDescriptionGetMediaSubType(d))
+            if let p = CMFormatDescriptionGetExtension(d, extensionKey: kCMFormatDescriptionExtension_ColorPrimaries) as? String {
+                primaries = p
+            }
+            if let tr = CMFormatDescriptionGetExtension(d, extensionKey: kCMFormatDescriptionExtension_TransferFunction) as? String {
+                transfer = tr
+                if tr == (kCVImageBufferTransferFunction_ITU_R_2100_HLG as String) ||
+                   tr == (kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ as String) {
+                    isHDR = true
+                }
+            }
+            if let m = CMFormatDescriptionGetExtension(d, extensionKey: kCMFormatDescriptionExtension_YCbCrMatrix) as? String {
+                matrix = m
+            }
+        }
+        let dimStr = (w != nil && h != nil) ? "\(w!)x\(h!)" : "?x?"
+        let debug = "codec=\(codec) size=\(dimStr) primaries=\(primaries) transfer=\(transfer) matrix=\(matrix)"
+        return (isHDR, debug, w, h)
+    }
+
+    /// Asynchronously fetches either a progressive 720p streaming AVPlayerItem ("stream") or
+    /// the full original AVPlayerItem ("original") from iCloud Photos, with instant Task cancellation
+    /// (`PHImageManager.cancelImageRequest`) and throttled download progress updates.
+    public func loadCloudVideoPlayerItem(
+        for entry: MediaEntry,
+        mode: String,
+        settings: AppSettings,
+        onProgress: (@Sendable (Int) -> Void)? = nil
+    ) async -> StreamingVideoResult? {
         guard case .photoAsset(let localID, true) = entry else { return nil }
         let res = PHAsset.fetchAssets(withLocalIdentifiers: [localID], options: nil)
         guard let asset = res.firstObject else { return nil }
 
+        let wantsOriginal = (mode.lowercased() == "original")
         let vOpts = PHVideoRequestOptions()
         vOpts.isNetworkAccessAllowed = true
-        vOpts.deliveryMode = .mediumQualityFormat
+        vOpts.deliveryMode = wantsOriginal ? .highQualityFormat : .mediumQualityFormat
         vOpts.version = .current
 
-        let box: UncheckedPlayerItemBox = await withCheckedContinuation { cont in
-            let lock = NSLock()
-            var resumed = false
-            PHImageManager.default().requestPlayerItem(forVideo: asset, options: vOpts) { item, _ in
-                lock.lock()
-                defer { lock.unlock() }
-                guard !resumed else { return }
-                resumed = true
-                cont.resume(returning: UncheckedPlayerItemBox(item: item))
+        if wantsOriginal, let onProgress {
+            let progressLock = NSLock()
+            var lastReported = -10
+            vOpts.progressHandler = { progress, _, _, _ in
+                let pct = max(0, min(99, Int((progress * 100.0).rounded())))
+                progressLock.lock()
+                let shouldEmit = (pct - lastReported >= 5) || (pct == 0 && lastReported < 0)
+                if shouldEmit { lastReported = pct }
+                progressLock.unlock()
+                if shouldEmit {
+                    onProgress(pct)
+                }
             }
         }
+
+        let reqBox = PhotoRequestBox()
+        let box: UncheckedPlayerItemBox = await withTaskCancellationHandler {
+            await withCheckedContinuation { cont in
+                let lock = NSLock()
+                var resumed = false
+                let reqID = PHImageManager.default().requestPlayerItem(forVideo: asset, options: vOpts) { item, _ in
+                    lock.lock()
+                    defer { lock.unlock() }
+                    guard !resumed else { return }
+                    resumed = true
+                    cont.resume(returning: UncheckedPlayerItemBox(item: item))
+                }
+                reqBox.setRequestID(reqID)
+            }
+        } onCancel: {
+            reqBox.cancel()
+        }
+
+        if Task.isCancelled { return nil }
         guard let playerItem = box.item else { return nil }
         let av = await MainActor.run { playerItem.asset }
         let duration = asset.duration > 0 ? asset.duration : ((try? await av.load(.duration))?.seconds ?? 0)
         let aTracks = (try? await av.loadTracks(withMediaType: .audio)) ?? []
         let vTracks = (try? await av.loadTracks(withMediaType: .video)) ?? []
-        var sourceIsHDR = false
-        if let vt = vTracks.first, let descs = try? await vt.load(.formatDescriptions) {
-            for d in descs {
-                if let tr = CMFormatDescriptionGetExtension(d, extensionKey: kCMFormatDescriptionExtension_TransferFunction) as? String {
-                    if tr == (kCVImageBufferTransferFunction_ITU_R_2100_HLG as String) ||
-                       tr == (kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ as String) {
-                        sourceIsHDR = true
-                    }
-                }
-            }
-        }
+        let trackInfo = await Self.inspectVideoTrack(vTracks.first)
         let isBoomerang = settings.photoFrame.boomerangEnabled && duration > 0.4 && duration <= settings.photoFrame.boomerangMaxSeconds
         let hasAudio = !isBoomerang && !aTracks.isEmpty
-        return StreamingVideoResult(playerItem: playerItem, hasAudio: hasAudio, boomerang: isBoomerang, sourceIsHDR: sourceIsHDR)
+        let resText = (trackInfo.width != nil && trackInfo.height != nil) ? "\(trackInfo.width!) × \(trackInfo.height!)" : nil
+        return StreamingVideoResult(
+            playerItem: playerItem,
+            hasAudio: hasAudio,
+            boomerang: isBoomerang,
+            sourceIsHDR: trackInfo.isHDR,
+            isOriginal: wantsOriginal,
+            trackDebugInfo: trackInfo.debug,
+            resolutionText: resText
+        )
+    }
+
+    /// Backwards-compatible convenience wrapper for 720p iCloud streaming.
+    public func loadStreamingPlayerItem(for entry: MediaEntry, settings: AppSettings) async -> StreamingVideoResult? {
+        return await loadCloudVideoPlayerItem(for: entry, mode: "stream", settings: settings, onProgress: nil)
     }
 
     private func loadPhotoKitVideo(asset: PHAsset, entryID: String, settings: AppSettings) async -> LoadedMediaItem? {
@@ -766,7 +885,9 @@ public final class MediaLibrary: NSObject, PHPhotoLibraryChangeObserver, @unchec
 
         let isLocal = Self.isAssetLocallyAvailable(asset, isVideo: true)
         if !isLocal {
-            // Poster-first for cloud-only videos: DesktopHostController attaches the 720p streaming AVPlayerItem asynchronously.
+            // Poster-first for cloud-only videos: DesktopHostController attaches either the 720p stream
+            // or downloads the full original asynchronously per settings.photoFrame.icloudVideoMode.
+            let wantsOriginal = settings.photoFrame.icloudVideoMode.lowercased() == "original"
             let duration = asset.duration
             let isBoomerang = settings.photoFrame.boomerangEnabled && duration > 0.4 && duration <= settings.photoFrame.boomerangMaxSeconds
             let (tStr, dStr, wStr) = formatDateParts(asset.creationDate)
@@ -803,16 +924,18 @@ public final class MediaLibrary: NSObject, PHPhotoLibraryChangeObserver, @unchec
                 resolutionText: "\(origW) × \(origH)",
                 megapixelsText: duration > 0 ? String(format: "%.1fs", duration) : nil,
                 formatText: "MOV",
-                deviceText: "Streaming (iCloud)",
+                deviceText: wantsOriginal ? "Downloading Original (iCloud)" : "iCloud 720p Stream",
                 specsText: nil,
-                fileSizeText: nil
+                fileSizeText: nil,
+                mediaQuality: wantsOriginal ? "loading" : "stream",
+                trackDebugInfo: nil
             )
         }
 
-        // Local video: attach AVPlayerItem immediately for zero-delay native playback.
+        // Local video: explicitly request highQualityFormat with no network download so we always play the true original.
         let vOpts = PHVideoRequestOptions()
-        vOpts.isNetworkAccessAllowed = true
-        vOpts.deliveryMode = .mediumQualityFormat
+        vOpts.isNetworkAccessAllowed = false
+        vOpts.deliveryMode = .highQualityFormat
         vOpts.version = .current
 
         let box: UncheckedPlayerItemBox = await withCheckedContinuation { cont in
@@ -869,25 +992,10 @@ public final class MediaLibrary: NSObject, PHPhotoLibraryChangeObserver, @unchec
         let duration = (try? await av.load(.duration))?.seconds ?? 0
         let vTracks = (try? await av.loadTracks(withMediaType: .video)) ?? []
         let aTracks = (try? await av.loadTracks(withMediaType: .audio)) ?? []
-        var sourceIsHDR = false
-        var origW = poster.width, origH = poster.height
-        if let vt = vTracks.first {
-            if let ns = try? await vt.load(.naturalSize), let tf = try? await vt.load(.preferredTransform) {
-                let sz = ns.applying(tf)
-                origW = max(1, Int(abs(sz.width).rounded()))
-                origH = max(1, Int(abs(sz.height).rounded()))
-            }
-            if let descs = try? await vt.load(.formatDescriptions) {
-                for d in descs {
-                    if let tr = CMFormatDescriptionGetExtension(d, extensionKey: kCMFormatDescriptionExtension_TransferFunction) as? String {
-                        if tr == (kCVImageBufferTransferFunction_ITU_R_2100_HLG as String) ||
-                           tr == (kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ as String) {
-                            sourceIsHDR = true
-                        }
-                    }
-                }
-            }
-        }
+        let trackInfo = await Self.inspectVideoTrack(vTracks.first)
+        let sourceIsHDR = trackInfo.isHDR
+        let origW = trackInfo.width ?? poster.width
+        let origH = trackInfo.height ?? poster.height
 
         let isBoomerang = settings.photoFrame.boomerangEnabled && duration > 0.4 && duration <= settings.photoFrame.boomerangMaxSeconds
         let hasAudio = !isBoomerang && !aTracks.isEmpty
@@ -902,7 +1010,7 @@ public final class MediaLibrary: NSObject, PHPhotoLibraryChangeObserver, @unchec
             hdrCGImage: nil,
             edrImage: nil,
             isP3: false,
-            // Per docs/hdr-sdr-spec.md §2 & §5: HDR videos are tonemapped to SDR -> isHDR=false, no HDR badge
+            // Per docs/hdr-sdr-spec.md §2 & §5: video HDR badge stays gated by §5 contract
             isHDR: false,
             sourceIsHDR: sourceIsHDR,
             hasGainMap: false,
@@ -925,9 +1033,11 @@ public final class MediaLibrary: NSObject, PHPhotoLibraryChangeObserver, @unchec
             resolutionText: "\(origW) × \(origH)",
             megapixelsText: duration > 0 ? String(format: "%.1fs", duration) : nil,
             formatText: formatHint,
-            deviceText: sourceIsHDR ? "HDR Video (Tonemapped)" : "Video",
+            deviceText: sourceIsHDR ? "Original HDR Video" : "Original Video",
             specsText: nil,
-            fileSizeText: nil
+            fileSizeText: nil,
+            mediaQuality: "original",
+            trackDebugInfo: trackInfo.debug
         )
     }
 

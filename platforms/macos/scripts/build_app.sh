@@ -16,7 +16,12 @@ if [[ -z "$SWIFT" || ! -x "$SWIFT" ]]; then
   exit 1
 fi
 
-echo "== Building LuminaDesk (release) =="
+HOST_ARCH="$(uname -m)"
+SDK_VER="$(xcrun --show-sdk-version 2>/dev/null || echo unknown)"
+echo "== Building LuminaDesk (release · arch=${HOST_ARCH} · macOS SDK ${SDK_VER}) =="
+if [[ "$HOST_ARCH" != "arm64" ]]; then
+  echo "NOTE: LuminaDesk macOS is designed and verified primarily for Apple Silicon (arm64); building for ${HOST_ARCH} as best-effort."
+fi
 cd "$MAC_DIR"
 "$SWIFT" build -c release
 
@@ -25,6 +30,8 @@ if [[ ! -x "$BIN_PATH" ]]; then
   echo "ERROR: Built binary not found at $BIN_PATH" >&2
   exit 1
 fi
+BIN_ARCHS="$(lipo -archs "$BIN_PATH" 2>/dev/null || echo "$HOST_ARCH")"
+echo "Binary archs: $BIN_ARCHS"
 
 echo "== Packaging $APP_DIR =="
 rm -rf "$APP_DIR"
