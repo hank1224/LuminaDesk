@@ -170,10 +170,12 @@ cd LuminaDesk
 python3 -c "import PIL, gi; gi.require_version('Gtk', '4.0'); gi.require_version('Adw', '1')"
 which ffmpeg ffprobe mpv playerctl
 ```
-If any package is missing on Ubuntu/Debian:
-```bash
-sudo apt install python3-pil python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 ffmpeg mpv libheif1 playerctl
-```
+If any package is missing:
+- Ubuntu / Debian: `sudo apt install python3-pil python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 ffmpeg mpv libheif1 playerctl`
+- Fedora: `sudo dnf install python3-pillow python3-gobject gtk4 libadwaita ffmpeg mpv libheif playerctl` (enable RPM Fusion Free if `ffmpeg`/`mpv`/HEVC are missing)
+- Arch Linux: `sudo pacman -S --needed python-pillow python-gobject gtk4 libadwaita ffmpeg mpv libheif playerctl`
+
+(`libheif1`/`libheif` and `playerctl` are optional and degrade gracefully if omitted.)
 
 ### Step 2 — Run Automated Linux & Color-Spec Tests
 ```bash
@@ -184,15 +186,20 @@ uv pip install --python .venv/bin/python pytest
 **Pass criteria**:
 - All tests in `tests/test_linux.py` pass (`0` failures), including live FFmpeg 10-bit HLG / PQ / 8-bit SDR swatch checks and `docs/hdr-sdr-spec.md` SSoT parity.
 
-### Step 3 — Install Extension & systemd Services, Configure Monitors, and Launch
+### Step 3 — Standalone Install, Configure Monitors, and Launch
 ```bash
 bash platforms/linux/scripts/install_linux.sh
-bash platforms/linux/scripts/start_linux.sh
+bash ~/.local/share/luminadesk/platforms/linux/scripts/start_linux.sh
 ```
+- `install_linux.sh` installs standalone runtime files to `~/.local/share/luminadesk/` and user config to `~/.config/luminadesk/settings.json` (migrating any existing repo `config/settings.json` / `config/api_keys.json` once and removing legacy `repo_root`), so the cloned repo can be moved or deleted afterwards.
 - Note: On a fresh GNOME Wayland session where `luminadesk@local` did not previously exist in `~/.local/share/gnome-shell/extensions/`, GNOME Shell may require a one-time log-out/log-in before `gnome-extensions enable luminadesk@local` discovers it.
-- To personalize monitors (e.g., `HDMI-1` = `hud_and_gallery`, `DP-2` = `gallery_only`), photo folder, or optional read-only NTFS `disk_uuid` + `relative_dir`, edit local gitignored `config/settings.json` or open the native GTK4 Settings UI:
+- To personalize monitors (e.g., `HDMI-1` = `hud_and_gallery`, `DP-2` = `gallery_only`), photo folder, or optional read-only NTFS `disk_uuid` + `relative_dir`, edit `~/.config/luminadesk/settings.json` or open the native GTK4 Settings UI:
   ```bash
-  python3 platforms/linux/core/settings_ui_linux.py
+  python3 ~/.local/share/luminadesk/platforms/linux/core/settings_ui_linux.py
+  ```
+- To cleanly remove all systemd services, GNOME extension files, `gsettings` entries, runtime files, and cache (add `--purge` to also delete `~/.config/luminadesk/`):
+  ```bash
+  bash ~/.local/share/luminadesk/platforms/linux/scripts/uninstall_linux.sh
   ```
 
 ### Step 4 — End-to-End Live Verification

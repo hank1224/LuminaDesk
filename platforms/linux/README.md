@@ -21,38 +21,62 @@
 
 ---
 
-## 安裝、啟動與驗證指令
+## 安裝、啟動、解除安裝與驗證指令
+
+### 1. 安裝系統依賴（跨發行版）
+
+| 發行版 | 完整依賴安裝指令（含選配 `libheif` / `playerctl`） |
+| :--- | :--- |
+| **Ubuntu / Debian** | `sudo apt install python3-pil python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 ffmpeg mpv libheif1 playerctl` |
+| **Fedora**（若需完整 HEVC / `mpv`，請先啟用 RPM Fusion Free） | `sudo dnf install python3-pillow python3-gobject gtk4 libadwaita ffmpeg mpv libheif playerctl` |
+| **Arch Linux / Manjaro / EndeavourOS** | `sudo pacman -S --needed python-pillow python-gobject gtk4 libadwaita ffmpeg mpv libheif playerctl` |
+
+> **優雅降級說明**：
+> - 未安裝 `playerctl` 時：音樂區塊自動顯示 `Unavailable`，不影響其餘遙測與相片牆，補裝後立即生效。
+> - 未安裝 `libheif1` / `libheif` 時：Apple HEIC / HDR Gain Map 會嘗試退回 SDR 解碼器或略過 `.heic` 並記錄一次警告，其餘 `JPG / PNG / WebP / 影片` 皆正常運作。
+
+### 2. 獨立路徑安裝、啟動與解除安裝
 
 ```bash
-# 1. 安裝系統依賴（Ubuntu / Debian）
-sudo apt install python3-pil python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 ffmpeg mpv libheif1 playerctl
-
-# 2. 安裝 GNOME Shell 擴充並註冊 systemd --user 服務
+# 安裝獨立執行檔至 ~/.local/share/luminadesk、使用者設定至 ~/.config/luminadesk，
+# 並複製 GNOME Shell 擴充與註冊 systemd --user 服務（安裝完成後可安全移動或刪除原始下載資料夾）
 bash platforms/linux/scripts/install_linux.sh
 
-# 3. 啟動服務並啟用擴充
-bash platforms/linux/scripts/start_linux.sh
+# 啟動服務並啟用擴充
+bash ~/.local/share/luminadesk/platforms/linux/scripts/start_linux.sh
 
-# 4. 執行自動化測試與端對端實機驗證
+# 執行自動化測試與端對端實機驗證
 pytest tests/test_linux.py -v
 python3 platforms/linux/scripts/verify_linux.py
+
+# 完整解除安裝（保留 ~/.config/luminadesk 設定；加 --purge 連同設定一併移除）
+bash ~/.local/share/luminadesk/platforms/linux/scripts/uninstall_linux.sh
 ```
 
 ### 常用控制指令
 
 ```bash
 # 立刻換下一組相片／影片
-python3 platforms/linux/core/photoframe_linux.py --next
+python3 ~/.local/share/luminadesk/platforms/linux/core/photoframe_linux.py --next
 
 # 切換目前播放影片聲音
-python3 platforms/linux/core/photoframe_linux.py --toggle-mute
+python3 ~/.local/share/luminadesk/platforms/linux/core/photoframe_linux.py --toggle-mute
 
 # 直接開啟 GTK4/Libadwaita 設定視窗
-python3 platforms/linux/core/settings_ui_linux.py
+python3 ~/.local/share/luminadesk/platforms/linux/core/settings_ui_linux.py
 
 # 檢視背景服務與 GNOME Shell 日誌
 systemctl --user status luminadesk-collector.service luminadesk-gallery.service
 journalctl --user -b /usr/bin/gnome-shell -p warning --no-pager -n 30
 ```
+
+---
+
+## v1.0 正式封裝評估（`.deb` vs `extensions.gnome.org`）
+
+| 方案 | 優點 | 限制與結論 |
+| :--- | :--- | :--- |
+| **Debian / Ubuntu `.deb` 套件（v1.0 主力建議）** | 可於 `DEBIAN/control` 直接宣告 `Depends:`（`python3-pil`, `python3-gi`, `gir1.2-gtk-4.0`, `gir1.2-adw-1`, `ffmpeg`, `mpv`）與 `Recommends:`（`libheif1`, `playerctl`），單一 `apt install ./luminadesk_*.deb` 完成依賴解析與 `/usr/share/luminadesk` + `/usr/lib/systemd/user` 乾淨佈署，並由 GitHub Actions 自動建置。 | 僅涵蓋 Debian/Ubuntu 家族（Fedora / Arch 沿用獨立安裝腳本或社群 RPM / AUR）；系統層級擴充需將 UUID 自 `@local` 升級為正式網域 UUID（如 `luminadesk@hank1224.github.io`）。 |
+| **GNOME Extensions (`extensions.gnome.org`, EGO)** | 可直接透過 GNOME Extension Manager 一鍵安裝／更新前端擴充。 | EGO **僅能發佈 JS 擴充本身**，無法打包或自動安裝 Python 背景服務、`systemd --user` 單元、`ffmpeg`、`mpv` 與 `libheif1`；且 EGO 審核嚴格限制 `session-modes: ["unlock-dialog"]`、外部指令呼叫與私密 `_backgroundGroup` 掛載。故不適合作為唯一發佈管道，待 v1.0 後端透過套件庫獨立發佈後再評估是否拆分上架。 |
 
 完整三平台共享資料契約請參考 [docs/architecture.md](../../docs/architecture.md) 與 [docs/hdr-sdr-spec.md](../../docs/hdr-sdr-spec.md)。

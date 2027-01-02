@@ -66,6 +66,7 @@ from collage_core import (  # noqa: E402
     solve_collage,
 )
 from color_spec import is_hdr_transfer  # noqa: E402
+import collector_linux as col  # noqa: E402
 import video_linux as vlin  # noqa: E402
 
 try:
@@ -737,6 +738,7 @@ class _HeifError(ctypes.Structure):
 
 _LIBHEIF = None
 _LIBHEIF_LOADED = False
+_LIBHEIF_MISSING_WARNED = False
 
 
 def _get_libheif():
@@ -914,21 +916,39 @@ def _decode_heic_libheif(path: Path) -> tuple[Image.Image, Image.Image, Image.Im
 
 def decode_photo_with_hdr(path: Path) -> tuple[Image.Image, Image.Image, Image.Image | None, str]:
     """Return (srgb_img, native_base_img, gainmap_L_or_None, colorspace)."""
+    global _LIBHEIF_MISSING_WARNED
     ext = path.suffix.lower()
     if ext in (".heic", ".heif"):
         try:
             return _decode_heic_libheif(path)
         except Exception as err:
+            if _get_libheif() is None and not _LIBHEIF_MISSING_WARNED:
+                LOG.warning(
+                    "libheif.so.1 not available; Apple HEIC / HDR Gain Map decoding requires "
+                    "libheif1 (Debian/Ubuntu) or libheif (Fedora/Arch). Falling back to SDR decoders "
+                    "or skipping HEIC photos."
+                )
+                _LIBHEIF_MISSING_WARNED = True
             LOG.debug("libheif decode fallback for %s: %s", path.name, err)
             if HAS_PIXBUF and GdkPixbuf is not None:
-                pb = GdkPixbuf.Pixbuf.new_from_file(str(path))
-                if pb is not None:
-                    pb = pb.apply_embedded_orientation()
-                    mode = "RGBA" if pb.get_has_alpha() else "RGB"
-                    img = Image.frombytes(mode, (pb.get_width(), pb.get_height()), pb.get_pixels(), "raw", mode, pb.get_rowstride(), 1).convert("RGB")
-                    return img, img, None, "srgb"
+                try:
+                    pb = GdkPixbuf.Pixbuf.new_from_file(str(path))
+                    if pb is not None:
+                        pb = pb.apply_embedded_orientation()
+                        orig_sz = (pb.get_width(), pb.get_height())
+                        mode = "RGBA" if pb.get_has_alpha() else "RGB"
+                        img = Image.frombytes(
+                            mode, orig_sz, pb.get_pixels(), "raw", mode, pb.get_rowstride(), 1
+                        ).convert("RGB")
+                        img = _cap_image_dim(img)
+                        img.info["orig_size"] = orig_sz
+                        return img, img, None, "srgb"
+                except Exception as pb_err:
+                    LOG.debug("GdkPixbuf HEIC fallback failed for %s: %s", path.name, pb_err)
             if not HAS_PILLOW_HEIF:
-                raise
+                raise RuntimeError(
+                    f"HEIC decoding unavailable for {path.name} (install libheif1 / libheif)"
+                ) from err
 
     with Image.open(path) as im:
         icc = im.info.get("icc_profile")
@@ -1423,6 +1443,12 @@ def prepare_next_frame(
             ))
 
     if not combined:
+        has_heic = any(Path(e["path"]).suffix.lower() in (".heic", ".heif") for e in lib.photos)
+        if has_heic and _get_libheif() is None:
+            raise RuntimeError(
+                "No readable photos or videos found (HEIC photos were skipped because libheif.so.1 is missing; "
+                "install libheif1 on Debian/Ubuntu or libheif on Fedora/Arch)"
+            )
         raise RuntimeError("No readable photos or videos found in source directory")
 
     if len(combined) > 1:
@@ -1613,11 +1639,12 @@ def _read_paused_monitors(cache: Path, manual_paused: bool) -> set[str]:
 # Main Multi-Monitor Daemon Loop
 # ---------------------------------------------------------------------------
 
-def run_daemon(root: Path, cache: Path, once: bool = False) -> None:
+def run_daemon(root: Path, cache: Path, once: bool = False, config_dir: Path | None = None) -> None:
     cache.mkdir(mode=0o700, parents=True, exist_ok=True)
     ctrl_dir = cache / "ctrl"
     ctrl_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    settings_path = root / "config" / "settings.json"
+    cfg_dir = col.resolve_config_dir(root, config_dir)
+    settings_path = cfg_dir / "settings.json"
     geocoder = ReverseGeocoder(cache / "geocode_cache.json")
     lib = MediaLibrary()
     player = vlin.LinuxVideoPlayer()
@@ -2031,6 +2058,7 @@ def run_daemon(root: Path, cache: Path, once: bool = False) -> None:
 def main() -> int:
     p = argparse.ArgumentParser(description="LuminaDesk Linux Multi-Monitor Gallery Engine")
     p.add_argument("--root", type=Path, default=ROOT)
+    p.add_argument("--config-dir", type=Path, default=None)
     p.add_argument("--cache", type=Path, default=default_cache_dir())
     group = p.add_mutually_exclusive_group()
     group.add_argument("--once", action="store_true", help="Generate frames for active monitors and exit")
@@ -2047,7 +2075,7 @@ def main() -> int:
             return send_control(args.cache, "toggle_mute")
         if args.reload:
             return send_control(args.cache, "reload")
-        run_daemon(args.root.resolve(), args.cache, once=args.once)
+        run_daemon(args.root.resolve(), args.cache, once=args.once, config_dir=args.config_dir)
         return 0
     except Exception as err:
         LOG.error("%s", err)

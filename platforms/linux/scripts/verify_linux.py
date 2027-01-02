@@ -14,6 +14,7 @@ Verifies:
 """
 from __future__ import annotations
 
+import argparse
 import json
 import os
 from pathlib import Path
@@ -34,8 +35,15 @@ INSPECT_REQ = RUNTIME_DIR / "luminadesk-inspect.req"
 
 
 def main() -> int:
+    p = argparse.ArgumentParser(description="LuminaDesk Linux End-to-End Verification Script")
+    p.add_argument("--root", type=Path, default=ROOT)
+    p.add_argument("--config-dir", type=Path, default=None)
+    args = p.parse_args()
+
+    root = args.root.resolve()
+    cfg_dir = col.resolve_config_dir(root, args.config_dir)
     cache = pf.default_cache_dir()
-    settings = col.load_settings(ROOT)
+    settings = col.load_settings(root, config_dir=cfg_dir)
     monitors = pf.query_all_monitors()
     modes = resolve_monitor_modes(settings, monitors)
 
@@ -56,7 +64,7 @@ def main() -> int:
     print("\n=== 2. Telemetry State Check ===")
     state = col.read_json(cache / "state.json")
     if not state or abs(time.time() - float(state.get("updated_at") or 0)) > 10.0:
-        state = col.run(ROOT, cache, once=True)
+        state = col.run(root, cache, once=True, config_dir=cfg_dir)
     cpu = state.get("cpu")
     ram = state.get("ram") or {}
     gpu = state.get("gpu") or {}

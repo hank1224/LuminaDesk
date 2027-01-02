@@ -1,0 +1,55 @@
+name: Linux Tests & Standalone Packaging Check
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "platforms/linux/**"
+      - "core/color_spec.py"
+      - "core/collage_core.py"
+      - "core/hud_canvas.py"
+      - "assets/shaders/luminadesk.glsl"
+      - "docs/hdr-sdr-spec.md"
+      - "tests/test_linux.py"
+      - ".github/workflows/linux.yml"
+  pull_request:
+    paths:
+      - "platforms/linux/**"
+      - "core/color_spec.py"
+      - "core/collage_core.py"
+      - "core/hud_canvas.py"
+      - "assets/shaders/luminadesk.glsl"
+      - "docs/hdr-sdr-spec.md"
+      - "tests/test_linux.py"
+      - ".github/workflows/linux.yml"
+  workflow_dispatch:
+
+jobs:
+  test-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux runtime & test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            python3-pil \
+            python3-gi \
+            gir1.2-gtk-4.0 \
+            gir1.2-adw-1 \
+            ffmpeg \
+            mpv \
+            libheif1 \
+            playerctl \
+            python3-pytest
+
+      - name: Validate Linux shell scripts syntax
+        run: |
+          bash -n platforms/linux/scripts/install_linux.sh
+          bash -n platforms/linux/scripts/start_linux.sh
+          bash -n platforms/linux/scripts/uninstall_linux.sh
+
+      - name: Run Linux unit & standalone install/uninstall tests
+        run: python3 -m pytest tests/test_linux.py -v

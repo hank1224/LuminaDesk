@@ -84,7 +84,6 @@ function sanitizeConnector(connector) {
 
 export default class LuminaDeskExtension extends Extension {
     enable() {
-        const home = GLib.get_home_dir();
         this._cacheDir = `${GLib.get_user_cache_dir()}/luminadesk`;
         this._ctrlDir = `${this._cacheDir}/ctrl`;
         this._statePath = `${this._cacheDir}/state.json`;
@@ -92,9 +91,11 @@ export default class LuminaDeskExtension extends Extension {
         this._reloadReqPath = `${this._cacheDir}/reload.req`;
         this._verifyJsonPath = `${this._cacheDir}/verify_state.json`;
 
-        this._repoRoot = this._resolveRepoRoot(home);
-        this._settingsPath = `${this._repoRoot}/config/settings.json`;
-        this._settingsExamplePath = `${this._repoRoot}/config/settings.example.json`;
+        this._installDir = this._resolveInstallDir();
+        const {cfgDir, settingsPath, exampleSettings} = this._resolveSettingsPaths();
+        this._configDir = cfgDir;
+        this._settingsPath = settingsPath;
+        this._settingsExamplePath = exampleSettings;
 
         this._settings = readJson(this._settingsPath) || readJson(this._settingsExamplePath) || {};
         this._state = readJson(this._statePath) || {};
@@ -276,17 +277,33 @@ export default class LuminaDeskExtension extends Extension {
         this._hdrColorStates?.clear();
     }
 
-    _resolveRepoRoot(home) {
-        const marker = `${home}/.config/luminadesk/repo_root`;
+    _resolveInstallDir() {
+        const dataInstall = `${GLib.get_user_data_dir()}/luminadesk`;
+        if (GLib.file_test(`${dataInstall}/platforms/linux/core/settings_ui_linux.py`, GLib.FileTest.IS_REGULAR))
+            return dataInstall;
+        // Legacy fallback only for pre-standalone installs that still carry a repo_root marker
+        const legacyMarker = `${GLib.get_user_config_dir()}/luminadesk/repo_root`;
         try {
-            const [ok, bytes] = GLib.file_get_contents(marker);
+            const [ok, bytes] = GLib.file_get_contents(legacyMarker);
             if (ok && bytes) {
                 const p = DECODER.decode(bytes).trim();
-                if (p && GLib.file_test(`${p}/config`, GLib.FileTest.IS_DIR))
+                if (p && GLib.file_test(`${p}/platforms/linux/core/settings_ui_linux.py`, GLib.FileTest.IS_REGULAR))
                     return p;
             }
         } catch (_e) {}
-        return `${home}/Codespace/LuminaDesk`;
+        return dataInstall;
+    }
+
+    _resolveSettingsPaths() {
+        const cfgDir = `${GLib.get_user_config_dir()}/luminadesk`;
+        const xdgSettings = `${cfgDir}/settings.json`;
+        const installSettings = `${this._installDir}/config/settings.json`;
+        const exampleSettings = `${this._installDir}/config/settings.example.json`;
+        const settingsPath = (
+            GLib.file_test(xdgSettings, GLib.FileTest.IS_REGULAR) ||
+            !GLib.file_test(installSettings, GLib.FileTest.IS_REGULAR)
+        ) ? xdgSettings : installSettings;
+        return {cfgDir, settingsPath, exampleSettings};
     }
 
     _framePathFor(connector) {
@@ -311,8 +328,16 @@ export default class LuminaDeskExtension extends Extension {
 
     _launchSettings() {
         try {
-            const script = `${this._repoRoot}/platforms/linux/core/settings_ui_linux.py`;
-            GLib.spawn_command_line_async(`python3 "${script}" --root "${this._repoRoot}"`);
+            const script = `${this._installDir}/platforms/linux/core/settings_ui_linux.py`;
+            const argv = [
+                'python3',
+                script,
+                '--root',
+                this._installDir,
+                '--config-dir',
+                this._configDir,
+            ];
+            GLib.spawn_async(null, argv, null, GLib.SpawnFlags.SEARCH_PATH, null);
         } catch (e) {
             console.error(`[luminadesk] Failed to launch Settings UI: ${e}`);
         }
