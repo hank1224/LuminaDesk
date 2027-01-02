@@ -26,7 +26,7 @@
 | 項目 | 說明與建議 |
 | :--- | :--- |
 | **桌面環境支援** | 目前主力原生支援 **GNOME Shell 46–50（Wayland）**（已於 Ubuntu 26.04.1 LTS + GNOME Shell 50.1 雙螢幕實機驗證）。其他合成器（Hyprland / Sway / KDE Plasma `wlr-layer-shell`）可透過共享的 `state.json` / `frame_<monitor>.json` 契約接入。 |
-| **iCloud 相片來源（雙系統使用者友善）** | Linux 沒有官方 iCloud 用戶端，可直接指向任意本機相片資料夾；若為 Windows＋Linux 雙系統使用者，亦可在 `~/.config/luminadesk/settings.json` 設定 `disk_uuid` 與 `relative_dir`，LuminaDesk 會自動以**唯讀模式**（`udisksctl mount -o ro`）安全掛載 Windows NTFS 相片槽，免 `sudo` 且不傷 Windows 檔案系統。 |
+| **iCloud 相片來源（雙系統使用者友善）** | Linux 沒有官方 iCloud 用戶端，可直接指向任意本機相片資料夾；若為 Windows＋Linux 雙系統使用者，亦可在 `~/.config/luminadesk/settings.json` 設定 `disk_uuid` 與 `relative_dir`，LuminaDesk 會自動以**唯讀模式**（`udisksctl mount -o ro`）安全掛載 Windows NTFS 相片槽，免 `sudo` 且不傷 Windows 檔案系統。<br>**必要前置**：Linux 核心無法喚回 Windows 雲端佔位符，請務必先在 Windows 端依 [Windows iCloud 圖文教學](platform-windows.md#icloud-for-windows-設定圖文教學) 勾選「**永遠保留在此裝置上**」並等狀態變成**實心綠勾**，同時開啟「下載高效率格式」與「下載 HDR 影片」，切到 Linux 後才能無錯讀取並完整點亮 16-bit HDR 照片與 10-bit HDR 影片（若有尚未下載完的佔位檔，LuminaDesk 會自動略過並在設定視窗顯示提醒）。 |
 | **獨立安裝與乾淨移除** | `install_linux.sh` 會將執行檔獨立安裝至 `~/.local/share/luminadesk/`、使用者設定獨立存放在 `~/.config/luminadesk/`，安裝完成後即可安全移動或刪除原始下載資料夾；日後執行 `uninstall_linux.sh`（或加 `--purge` 連同設定清除）即可完整停用並移除所有服務、擴充與 `gsettings` 項目。 |
 | **桌布動態影片與全螢幕省電** | 內建以硬體解碼 `mpv` 在拼貼卡片內直接播放原生 10-bit PQ HDR／SDR 影片與 IG 風格 Boomerang 短片（視窗覆蓋時透過隱藏最小化機制維持零破圖）；被全螢幕／最大化視窗蓋住或鎖屏時，該螢幕會自動暫停影片並**凍結輪播倒數**，回到桌面再給予 15 秒緩衝期。 |
 | **首次啟用 GNOME 擴充** | 若為全新安裝擴充套件，GNOME Wayland 可能需要登出重登一次讓 GNOME Shell 掃描新加入的 `luminadesk@local` 目錄，之後即可由 `gnome-extensions enable luminadesk@local` 或頂部選單隨時切換。 |

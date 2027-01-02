@@ -10,6 +10,7 @@ from __future__ import annotations
 import colorsys
 import math
 import random
+import time
 from PIL import Image
 
 DESIGN_W = 480
@@ -659,3 +660,105 @@ def pick_fair_video_monitor(due_names: list[str], all_active_names: list[str], b
         if m in due_set:
             return bag.pop(idx)
     return random.choice(due_names)
+
+
+# ---------------------------------------------------------------------------
+# Cross-Platform Media Library Health & Cloud-Placeholder Diagnostics
+# ---------------------------------------------------------------------------
+
+WIN_ATTR_OFFLINE = 0x00001000
+WIN_ATTR_RECALL_ON_OPEN = 0x00040000
+WIN_ATTR_RECALL_ON_DATA_ACCESS = 0x00400000
+WIN_CLOUD_PLACEHOLDER_MASK = (
+    WIN_ATTR_OFFLINE | WIN_ATTR_RECALL_ON_OPEN | WIN_ATTR_RECALL_ON_DATA_ACCESS
+)
+
+
+def build_library_health(
+    source_dir: str,
+    *,
+    folder_exists: bool = True,
+    local_photos: int = 0,
+    local_videos: int = 0,
+    cloud_placeholders: int = 0,
+    heic_count: int = 0,
+    jpg_count: int = 0,
+    using_demo_fallback: bool = False,
+    platform_hint: str = "windows",
+    truncated: bool = False,
+) -> dict:
+    """Build canonical library_health.json payload shared across Windows and Linux."""
+    local_total = max(0, int(local_photos)) + max(0, int(local_videos))
+    cloud_n = max(0, int(cloud_placeholders))
+    heic_n = max(0, int(heic_count))
+    jpg_n = max(0, int(jpg_count))
+    is_linux = str(platform_hint or "").lower() == "linux"
+
+    severity = "ok"
+    warnings: list[str] = []
+
+    if not folder_exists:
+        severity = "warning"
+        warnings.append("Photo folder not found (temporarily using built-in demo photos).")
+    elif cloud_n > 0 and local_total == 0:
+        severity = "warning"
+        if is_linux:
+            warnings.append(
+                f"All {cloud_n:,} item(s) are Windows cloud-only placeholders (using demo photos). "
+                "In Windows Explorer, right-click the iCloud Photos folder -> 'Always keep on this device' "
+                "and wait for the solid green check."
+            )
+        else:
+            warnings.append(
+                f"All {cloud_n:,} item(s) are cloud-only iCloud placeholders (using demo photos until downloaded). "
+                "Right-click the folder in Explorer -> 'Always keep on this device'."
+            )
+    elif cloud_n > 0:
+        severity = "warning"
+        if is_linux:
+            warnings.append(
+                f"Skipped {cloud_n:,} Windows cloud-only placeholder(s) unreadable on Linux NTFS "
+                f"(playing {local_photos:,} local photos + {local_videos:,} videos). "
+                "Enable 'Always keep on this device' in Windows Explorer to sync the rest."
+            )
+        else:
+            warnings.append(
+                f"Skipped {cloud_n:,} cloud-only placeholder(s) not yet downloaded locally "
+                f"(playing {local_photos:,} local photos + {local_videos:,} videos meanwhile). "
+                "Enable 'Always keep on this device' in Explorer for full library access."
+            )
+    elif local_total == 0:
+        severity = "warning"
+        warnings.append("No readable photos or videos found in this folder (using built-in demo photos).")
+
+    if folder_exists and "icloud" in str(source_dir or "").lower() and jpg_n >= 10 and heic_n == 0:
+        warnings.append(
+            "Only JPEG photos detected in iCloud folder (no HEIC). Enable 'Download High Efficiency format photos "
+            "and videos' in iCloud for Windows to preserve Apple HDR & Display P3."
+        )
+        if severity == "ok":
+            severity = "info"
+
+    plus = "+" if truncated else ""
+    if warnings:
+        summary = warnings[0]
+    elif heic_n > 0:
+        summary = f"Ready: {local_photos:,}{plus} local photos ({heic_n:,} HEIC) · {local_videos:,}{plus} videos"
+    else:
+        summary = f"Ready: {local_photos:,}{plus} local photos · {local_videos:,}{plus} videos"
+
+    return dict(
+        source_dir=str(source_dir or ""),
+        folder_exists=bool(folder_exists),
+        local_photos=int(local_photos),
+        local_videos=int(local_videos),
+        cloud_placeholders=cloud_n,
+        heic_count=heic_n,
+        jpg_count=jpg_n,
+        using_demo_fallback=bool(using_demo_fallback),
+        truncated=bool(truncated),
+        severity=severity,
+        summary=summary,
+        warnings=warnings,
+        updated_at=time.time(),
+    )

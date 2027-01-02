@@ -283,6 +283,22 @@ def open_settings_window(
             )
             grp_gal.add(ntfs_row)
 
+        cached_health = col.read_json(cache / "library_health.json")
+        if isinstance(cached_health, dict) and cached_health.get("summary"):
+            sev = str(cached_health.get("severity") or "ok")
+            h_title = (
+                "Library Warning (iCloud / Offline Sync)"
+                if sev == "warning"
+                else ("Library Hint" if sev == "info" else "Library Status")
+            )
+            health_row = Adw.ActionRow(
+                title=h_title,
+                subtitle=str(cached_health["summary"]),
+            )
+            if sev == "warning":
+                health_row.add_css_class("warning")
+            grp_gal.add(health_row)
+
         inc_vid_row = Adw.SwitchRow(
             title="Embed live video card inside collage",
             subtitle="Play .MOV / .MP4 / Live Photos directly inside a collage card (max 1 across all monitors)",

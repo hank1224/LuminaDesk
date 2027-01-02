@@ -34,6 +34,7 @@ import random
 import re
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -55,7 +56,9 @@ from collage_core import (  # noqa: E402
     DESIGN_H,
     DESIGN_W,
     MAX_COLLAGE_CARDS,
+    WIN_CLOUD_PLACEHOLDER_MASK,
     RotationScheduler,
+    build_library_health,
     compute_dhash,
     compute_layout_geometry,
     compute_spatial_gradient_and_theme,
@@ -1038,10 +1041,30 @@ def compose_hdr_pq_raw(
         return True
 
 
+def is_linux_ntfs_cloud_placeholder(path: Path) -> bool:
+    """Detect Windows Cloud Filter placeholders on Linux ntfs3 via read-only system.ntfs_attrib xattr."""
+    getxattr = getattr(os, "getxattr", None)
+    if getxattr is None:
+        return False
+    try:
+        raw = getxattr(str(path), "system.ntfs_attrib")
+        if len(raw) >= 4:
+            attrs = struct.unpack("<I", raw[:4])[0]
+            return bool(attrs & WIN_CLOUD_PLACEHOLDER_MASK)
+    except OSError:
+        return False
+    return False
+
+
 def is_readable_media(path: Path) -> bool:
     try:
         st = path.stat()
-        return st.st_size >= MIN_FILE_BYTES
+        if st.st_size < MIN_FILE_BYTES:
+            return False
+        if is_linux_ntfs_cloud_placeholder(path):
+            return False
+        with path.open("rb") as f:
+            return len(f.read(16)) >= 12
     except OSError:
         return False
 
@@ -1058,30 +1081,142 @@ class MediaLibrary:
         self.video_bag: list[int] = []
         self.bad_paths: set[str] = set()
         self.source_dir: Path | None = None
+        self.configured_source_dir: Path | None = None
+        self.cloud_placeholder_count: int = 0
+        self.heic_count: int = 0
+        self.jpg_count: int = 0
+        self.using_demo_fallback: bool = False
         self.last_scan: float = 0.0
+        self.last_health: dict | None = None
+        self._warned_sig: tuple | None = None
+        self._cache_dir: Path | None = None
 
-    def scan(self, source_dir: Path) -> None:
+    def _emit_health(self, folder_exists: bool, local_photos: int, local_videos: int) -> dict:
+        health = build_library_health(
+            str(self.configured_source_dir or self.source_dir or ""),
+            folder_exists=folder_exists,
+            local_photos=local_photos,
+            local_videos=local_videos,
+            cloud_placeholders=self.cloud_placeholder_count,
+            heic_count=self.heic_count,
+            jpg_count=self.jpg_count,
+            using_demo_fallback=self.using_demo_fallback,
+            platform_hint="linux",
+        )
+        self.last_health = health
+        if self._cache_dir is not None:
+            try:
+                atomic_write(
+                    self._cache_dir / "library_health.json",
+                    json.dumps(health, ensure_ascii=False, indent=2) + "\n",
+                )
+            except OSError:
+                pass
+        warn_sig = (
+            str(self.configured_source_dir or ""),
+            self.cloud_placeholder_count > 0,
+            self.using_demo_fallback,
+            tuple(health["warnings"]),
+        )
+        if health["warnings"] and warn_sig != self._warned_sig:
+            self._warned_sig = warn_sig
+            for w in health["warnings"]:
+                LOG.warning("Library health: %s", w)
+        elif not health["warnings"]:
+            self._warned_sig = None
+        return health
+
+    def scan(
+        self,
+        source_dir: Path,
+        *,
+        fallback_demo_dir: Path | None = None,
+        cache: Path | None = None,
+    ) -> dict:
+        src = Path(source_dir)
+        self._cache_dir = Path(cache) if cache is not None else self._cache_dir
+        folder_exists = src.is_dir()
         photos: list[dict] = []
         videos: list[dict] = []
-        for dirpath, _dirnames, filenames in os.walk(source_dir):
-            for fname in filenames:
-                if fname.startswith(".") or fname.startswith("._"):
-                    continue
-                ext = Path(fname).suffix.lower()
-                full = os.path.join(dirpath, fname)
-                if full in self.bad_paths:
-                    continue
-                if ext in IMAGE_EXTS:
-                    photos.append(dict(path=full, kind="photo", name=fname))
-                elif ext in VIDEO_EXTS:
-                    videos.append(dict(path=full, kind="video", name=fname))
+        cloud_n = 0
+        heic_n = 0
+        jpg_n = 0
+
+        if folder_exists:
+            getxattr = getattr(os, "getxattr", None)
+            xattr_mode: str = "probe" if getxattr is not None else "off"
+            for dirpath, _dirnames, filenames in os.walk(src):
+                for fname in filenames:
+                    if fname.startswith(".") or fname.startswith("._"):
+                        continue
+                    ext = Path(fname).suffix.lower()
+                    if ext not in IMAGE_EXTS and ext not in VIDEO_EXTS:
+                        continue
+                    full = os.path.join(dirpath, fname)
+                    if full in self.bad_paths:
+                        continue
+                    if xattr_mode != "off" and getxattr is not None:
+                        try:
+                            raw_attr = getxattr(full, "system.ntfs_attrib")
+                            xattr_mode = "on"
+                            if len(raw_attr) >= 4 and (struct.unpack("<I", raw_attr[:4])[0] & WIN_CLOUD_PLACEHOLDER_MASK):
+                                cloud_n += 1
+                                continue
+                        except OSError:
+                            if xattr_mode == "probe":
+                                xattr_mode = "off"
+                    if ext in IMAGE_EXTS:
+                        photos.append(dict(path=full, kind="photo", name=fname))
+                        if ext in (".heic", ".heif"):
+                            heic_n += 1
+                        elif ext in (".jpg", ".jpeg"):
+                            jpg_n += 1
+                    elif ext in VIDEO_EXTS:
+                        videos.append(dict(path=full, kind="video", name=fname))
+
+        local_photo_n = len(photos)
+        local_video_n = len(videos)
+        using_fallback = False
+        effective_dir = src
+
+        if (
+            local_photo_n == 0
+            and local_video_n == 0
+            and fallback_demo_dir is not None
+            and Path(fallback_demo_dir).is_dir()
+        ):
+            fb = Path(fallback_demo_dir).resolve()
+            if not folder_exists or fb != src.resolve():
+                for dirpath, _dirnames, filenames in os.walk(fb):
+                    for fname in filenames:
+                        if fname.startswith(".") or fname.startswith("._"):
+                            continue
+                        ext = Path(fname).suffix.lower()
+                        full = os.path.join(dirpath, fname)
+                        if ext in IMAGE_EXTS:
+                            photos.append(dict(path=full, kind="photo", name=fname))
+                        elif ext in VIDEO_EXTS:
+                            videos.append(dict(path=full, kind="video", name=fname))
+                if photos or videos:
+                    effective_dir = fb
+                    using_fallback = True
+
         self.photos = photos
         self.videos = videos
-        self.source_dir = source_dir
+        self.source_dir = effective_dir
+        self.configured_source_dir = src
+        self.cloud_placeholder_count = cloud_n
+        self.heic_count = heic_n
+        self.jpg_count = jpg_n
+        self.using_demo_fallback = using_fallback
         self.last_scan = time.monotonic()
         self._refill_photos()
         self._refill_videos()
-        LOG.info("Indexed %d photos + %d videos from %s", len(photos), len(videos), source_dir)
+        LOG.info(
+            "Indexed %d local photos (%d HEIC) + %d videos from %s (cloud_placeholders=%d fallback=%s)",
+            local_photo_n, heic_n, local_video_n, src, cloud_n, using_fallback,
+        )
+        return self._emit_health(folder_exists, local_photo_n, local_video_n)
 
     def _refill_photos(self) -> None:
         self.photo_bag = list(range(len(self.photos)))
@@ -1876,19 +2011,26 @@ def run_daemon(root: Path, cache: Path, once: bool = False, config_dir: Path | N
                 continue
 
             src = resolve_source_dir(pf_cfg, root=root)
+            demo_dir = (root / "assets" / "demo" / "photos").resolve()
             if src is None:
-                LOG.warning("Source directory unavailable; retrying in 5s")
                 if once:
+                    LOG.warning("Source directory unavailable")
                     raise RuntimeError("Source directory unavailable")
-                time.sleep(5.0)
-                prev_tick = time.monotonic()
-                continue
+                src = demo_dir
 
-            if lib.source_dir != src or (time.monotonic() - lib.last_scan) > 1800 or (not lib.photos and not lib.videos):
-                lib.scan(src)
+            now = time.monotonic()
+            rescan_interval = 120.0 if (lib.cloud_placeholder_count > 0 or lib.using_demo_fallback) else 1800.0
+            if lib.configured_source_dir != src or (now - lib.last_scan) > rescan_interval or (not lib.photos and not lib.videos):
+                was_fallback = lib.using_demo_fallback
+                lib.scan(src, fallback_demo_dir=demo_dir, cache=cache)
+                if was_fallback and not lib.using_demo_fallback:
+                    for pf_inst in prefetchers.values():
+                        pf_inst.invalidate()
+                    for m in monitors:
+                        if modes.get(m["connector"]) != "off":
+                            scheduler.trigger_now(m["connector"])
 
             interval = max(15.0, float(pf_cfg.get("interval_seconds", 600)))
-            now = time.monotonic()
             dt_sec = max(0.0, now - prev_tick)
             prev_tick = now
 

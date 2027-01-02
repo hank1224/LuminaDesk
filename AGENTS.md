@@ -52,7 +52,10 @@ powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\LuminaDesk\app\scrip
    - `D:\Pictures\iCloud Photos\Photos`
    - `D:\Photos\iCloud Photos\Photos`
    - `$env:USERPROFILE\Pictures`
-   - **Important prerequisite**: Remind the user to right-click the **iCloud Photos** folder in Explorer and enable **"Always keep on this device" (永遠保留在此裝置上)** so synced items are real local files rather than cloud-only placeholder stubs.
+   - **Important iCloud for Windows prerequisites**: Remind the user to:
+     1. In **iCloud for Windows → Photos Settings**, enable **"Download High Efficiency format photos and videos"** (preserves HEIC Display P3 + Apple HDR Gain Map; grayed-out checked is normal) and optionally **"Download HDR videos"** (recommended for HDR displays / Linux dual-boot).
+     2. In Explorer, right-click the **iCloud Photos\Photos** folder → enable **"Always keep on this device" (永遠保留在此裝置上)** and wait for the solid green check so files are real local copies rather than cloud placeholders (LuminaDesk skips unhydrated placeholders safely and re-scans every 60s during download).
+     3. Warn that **iCloud Photos is two-way sync**: deleting files inside that PC folder also deletes them from iPhone/iCloud — never delete or move files inside it (LuminaDesk is strictly read-only).
 3. Ask the user concisely to confirm:
    - Which photo/iCloud folder path to use (or keep built-in `assets/demo/photos` for a quick test).
    - Multi-monitor layout preference (`DISPLAY1`: `hud_and_gallery`, `DISPLAY2`: `gallery_only` with zero HUD/zero whitespace, or `off`; independent vs synced groups).

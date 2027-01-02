@@ -343,3 +343,126 @@ def test_pack_release_windows_and_full_downloads_folder_lifecycle(tmp_path):
     )
     assert uninst_purge.returncode == 0, f"Uninstall -Purge failed:\n{uninst_purge.stdout}\n{uninst_purge.stderr}"
     assert not config_dir.exists()
+
+
+def test_win_cloud_placeholder_detection_and_zero_hydration(tmp_path, monkeypatch):
+    """Cloud-only placeholders must be detected via st_file_attributes without ever calling open()."""
+    from types import SimpleNamespace
+    import collage_core as cc
+    import photoframe_win as pf
+
+    assert pf.is_win_cloud_placeholder(SimpleNamespace(st_file_attributes=cc.WIN_ATTR_RECALL_ON_DATA_ACCESS)) is True
+    assert pf.is_win_cloud_placeholder(SimpleNamespace(st_file_attributes=cc.WIN_ATTR_RECALL_ON_OPEN)) is True
+    assert pf.is_win_cloud_placeholder(SimpleNamespace(st_file_attributes=cc.WIN_ATTR_OFFLINE)) is True
+    assert pf.is_win_cloud_placeholder(SimpleNamespace(st_file_attributes=0x20)) is False
+
+    cloud_file = tmp_path / "IMG_CLOUD.HEIC"
+    cloud_file.write_bytes(b"fake" * 2048)
+
+    orig_stat = Path.stat
+
+    def _fake_stat(self, *args, **kwargs):
+        if self == cloud_file:
+            return SimpleNamespace(st_size=3_500_000, st_file_attributes=cc.WIN_ATTR_RECALL_ON_DATA_ACCESS | 0x20)
+        return orig_stat(self, *args, **kwargs)
+
+    def _forbid_open(self, *args, **kwargs):
+        raise AssertionError(f"open() must NEVER be called on cloud placeholder {self}")
+
+    monkeypatch.setattr(Path, "stat", _fake_stat)
+    monkeypatch.setattr(Path, "open", _forbid_open)
+    assert pf.is_readable_media(cloud_file) is False
+
+
+def test_icloud_jpeg_only_vs_regular_jpeg_folder_hint():
+    """Only iCloud-like paths with >=10 JPEGs and 0 HEIC should show the High Efficiency hint."""
+    import collage_core as cc
+
+    icloud_h = cc.build_library_health(
+        r"D:\Photos\iCloud Photos\Photos",
+        folder_exists=True,
+        local_photos=25,
+        local_videos=2,
+        cloud_placeholders=0,
+        heic_count=0,
+        jpg_count=25,
+        platform_hint="windows",
+    )
+    assert icloud_h["severity"] == "info"
+    assert any("Download High Efficiency" in w for w in icloud_h["warnings"])
+
+    regular_h = cc.build_library_health(
+        r"D:\Wallpapers\Favorites",
+        folder_exists=True,
+        local_photos=25,
+        local_videos=0,
+        cloud_placeholders=0,
+        heic_count=0,
+        jpg_count=25,
+        platform_hint="windows",
+    )
+    assert regular_h["severity"] == "ok"
+    assert regular_h["warnings"] == []
+
+
+def test_all_placeholder_folder_graceful_demo_fallback(tmp_path, monkeypatch):
+    """When all files in a folder are cloud placeholders, MediaLibrary falls back to demo photos cleanly."""
+    from types import SimpleNamespace
+    import collage_core as cc
+    import photoframe_win as pf
+
+    icloud_dir = tmp_path / "iCloud Photos" / "Photos"
+    icloud_dir.mkdir(parents=True)
+    for i in range(5):
+        (icloud_dir / f"IMG_{i:04d}.HEIC").write_bytes(b"\x00" * 16)
+
+    orig_is_cloud = pf.is_win_cloud_placeholder
+
+    class _FakeEntry:
+        def __init__(self, real_entry):
+            self._e = real_entry
+            self.name = real_entry.name
+            self.path = real_entry.path
+
+        def is_dir(self, follow_symlinks=False):
+            return self._e.is_dir(follow_symlinks=follow_symlinks)
+
+        def is_file(self, follow_symlinks=False):
+            return self._e.is_file(follow_symlinks=follow_symlinks)
+
+        def stat(self, follow_symlinks=False):
+            if str(icloud_dir) in self.path:
+                return SimpleNamespace(st_size=2_500_000, st_file_attributes=cc.WIN_ATTR_RECALL_ON_DATA_ACCESS)
+            return self._e.stat(follow_symlinks=follow_symlinks)
+
+    orig_scandir = os.scandir
+
+    class _FakeScandir:
+        def __init__(self, path):
+            self._ctx = orig_scandir(path)
+
+        def __enter__(self):
+            return [_FakeEntry(e) for e in self._ctx.__enter__()]
+
+        def __exit__(self, *args):
+            return self._ctx.__exit__(*args)
+
+    monkeypatch.setattr(os, "scandir", _FakeScandir)
+    assert orig_is_cloud(SimpleNamespace(st_file_attributes=cc.WIN_ATTR_RECALL_ON_DATA_ACCESS)) is True
+
+    cache_dir = tmp_path / "cache"
+    lib = pf.MediaLibrary()
+    health = lib.scan(icloud_dir, fallback_demo_dir=ROOT / "assets" / "demo" / "photos", cache=cache_dir)
+
+    assert lib.using_demo_fallback is True
+    assert lib.cloud_placeholder_count == 5
+    assert len(lib.photos) >= 1
+    assert health["severity"] == "warning"
+    assert health["using_demo_fallback"] is True
+    assert health["cloud_placeholders"] == 5
+    assert any("Always keep on this device" in w for w in health["warnings"])
+
+    written = json.loads((cache_dir / "library_health.json").read_text(encoding="utf-8"))
+    assert written["cloud_placeholders"] == 5
+    assert written["using_demo_fallback"] is True
+

@@ -82,7 +82,11 @@ git clone https://github.com/hank1224/LuminaDesk.git
 cd LuminaDesk
 powershell -ExecutionPolicy Bypass -File .\scripts\install_windows.ps1
 ```
-雙擊右下角系統匣 LuminaDesk 圖示（或開始功能表 `LuminaDesk Settings`），將「Photo Folder」指向你的 iCloud Photos 資料夾即可（**重要前置**：在 iCloud for Windows 中請右鍵 Photos 資料夾 → 勾選「**永遠保留在此裝置上**」，避免只剩雲端佔位連結無法讀取）。
+雙擊右下角系統匣 LuminaDesk 圖示（或開始功能表 `LuminaDesk Settings`），將「Photo Folder」指向你的 iCloud Photos 資料夾即可。  
+**⚠️ iCloud for Windows 必看前置（30 秒不踩雷，詳細圖文見 [docs/platform-windows.md](docs/platform-windows.md#icloud-for-windows-設定圖文教學)）**：
+1. 在 iCloud 照片設定中確認勾選「**下載高效率格式照片和影片**」（保留 HEIC Display P3 ＋ Apple HDR 高光；有 HDR 螢幕或雙系統 Linux 建議一併勾選「**下載 HDR 影片**」）。
+2. 在檔案總管右鍵 `Photos` 資料夾 → 勾選「**永遠保留在此裝置上**」（避免切圖／播片卡頓與離線失效，也是雙系統 Linux 讀取的必要條件）。
+3. **切勿刪除資料夾內檔案**：iCloud 照片為**雙向同步**，在電腦端刪除照片會同步移除手機與雲端上的原檔（LuminaDesk 全程僅唯讀）。
 
 #### macOS（Apple Silicon，僅需 Command Line Tools、免裝完整 Xcode）
 ```bash

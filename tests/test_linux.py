@@ -764,3 +764,50 @@ def test_pack_release_linux_tarball_extract_and_install(tmp_path):
     )
     assert r_un.returncode == 0
     assert not install_dir.exists() and not conf_dir.exists()
+
+
+def test_linux_ntfs_cloud_placeholder_guard_and_demo_fallback(tmp_path, monkeypatch):
+    """Linux scanner must detect Windows NTFS cloud placeholders via system.ntfs_attrib and fall back gracefully."""
+    import struct
+    import collage_core as cc
+
+    icloud_dir = tmp_path / "iCloud Photos" / "Photos"
+    icloud_dir.mkdir(parents=True)
+    p_cloud = icloud_dir / "IMG_CLOUD.HEIC"
+    p_cloud.write_bytes(b"\x00" * 8192)
+    p_local = icloud_dir / "IMG_LOCAL.jpg"
+    Image.new("RGB", (640, 480), (40, 90, 150)).save(p_local, format="JPEG")
+
+    def _fake_getxattr(path_str, attr_name):
+        assert attr_name == "system.ntfs_attrib"
+        if str(path_str).endswith("IMG_CLOUD.HEIC"):
+            return struct.pack("<I", cc.WIN_ATTR_RECALL_ON_DATA_ACCESS | 0x20)
+        return struct.pack("<I", 0x20)
+
+    monkeypatch.setattr(os, "getxattr", _fake_getxattr, raising=False)
+
+    assert pf.is_linux_ntfs_cloud_placeholder(p_cloud) is True
+    assert pf.is_linux_ntfs_cloud_placeholder(p_local) is False
+    assert pf.is_readable_media(p_cloud) is False
+    assert pf.is_readable_media(p_local) is True
+
+    # Mixed folder: skips cloud placeholder, indexes local photo, writes warning health
+    cache_dir = tmp_path / "cache"
+    lib = pf.MediaLibrary()
+    health = lib.scan(icloud_dir, fallback_demo_dir=ROOT / "assets" / "demo" / "photos", cache=cache_dir)
+    assert len(lib.photos) == 1
+    assert lib.photos[0]["name"] == "IMG_LOCAL.jpg"
+    assert lib.cloud_placeholder_count == 1
+    assert lib.using_demo_fallback is False
+    assert health["severity"] == "warning"
+    assert (cache_dir / "library_health.json").is_file()
+
+    # All-placeholder folder: falls back to built-in demo photos cleanly
+    p_local.unlink()
+    lib2 = pf.MediaLibrary()
+    health2 = lib2.scan(icloud_dir, fallback_demo_dir=ROOT / "assets" / "demo" / "photos", cache=cache_dir)
+    assert lib2.using_demo_fallback is True
+    assert lib2.cloud_placeholder_count == 1
+    assert len(lib2.photos) >= 1
+    assert health2["using_demo_fallback"] is True
+
