@@ -85,7 +85,10 @@ def test_golden_schema_cases():
 
 def test_workspace_paths_os_conventions():
     win_ws = wp.default_workspace_dir("windows", env={"LOCALAPPDATA": r"C:\Users\Demo\AppData\Local"})
-    assert str(win_ws).replace("\\", "/").endswith("AppData/Local/LuminaDesk/workspace")
+    assert str(win_ws).replace("\\", "/").endswith("AppData/Local/LuminaDesk/config")
+
+    cfg_override = wp.resolve_workspace_dir(os_name="windows", env={"LUMINADESK_CONFIG_DIR": r"C:\CustomLumina"})
+    assert str(cfg_override).replace("\\", "/").endswith("CustomLumina")
 
     linux_ws = wp.default_workspace_dir("linux", env={"XDG_CONFIG_HOME": "/tmp/xdg_cfg"})
     assert str(linux_ws).replace("\\", "/") == "/tmp/xdg_cfg/luminadesk"
@@ -94,14 +97,19 @@ def test_workspace_paths_os_conventions():
     assert str(mac_ws).replace("\\", "/").endswith("Library/Application Support/LuminaDesk")
 
 
-def test_init_workspace_clean_and_preserves_existing_v2_files(tmp_path):
+def test_init_workspace_clean_resets_v1_and_preserves_existing_v2_files(tmp_path):
     ws_dir = tmp_path / "workspace"
+    ws_dir.mkdir(parents=True)
+    # Plant a legacy v1 settings.json (no schema_version == 2); v2 init must cleanly replace it
+    wp.atomic_write_json(ws_dir / "settings.json", {"monitors": {"DISPLAY1": {"mode": "hud_and_gallery"}}})
+
     first = wp.init_workspace(ws_dir, os_name="windows")
     assert set(first["created"]) == {"settings.json", "layout.json", "CUSTOMIZE.md"}
     assert first["preserved"] == []
     assert (ws_dir / "widgets").is_dir()
+    assert wp.read_json(ws_dir / "settings.json")["schema_version"] == 2
 
-    # Customize v2 files to simulate user edits before a core upgrade
+    # Customize v2 files to simulate user edits before a v2 core upgrade
     custom_settings = wp.read_json(ws_dir / "settings.json")
     custom_settings["photo_frame"]["source_dir"] = "D:/MyPhotos"
     wp.atomic_write_json(ws_dir / "settings.json", custom_settings)
@@ -110,7 +118,7 @@ def test_init_workspace_clean_and_preserves_existing_v2_files(tmp_path):
     custom_layout["macos"]["desktop_mode"] = "native_coexistence"
     wp.atomic_write_json(ws_dir / "layout.json", custom_layout)
 
-    # Re-running init_workspace (e.g. after engine upgrade) MUST preserve user's v2 files
+    # Re-running init_workspace (e.g. after v2 upgrade) MUST preserve existing v2 user files
     second = wp.init_workspace(ws_dir, os_name="windows")
     assert "settings.json" in second["preserved"]
     assert "layout.json" in second["preserved"]

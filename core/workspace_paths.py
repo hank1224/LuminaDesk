@@ -38,7 +38,7 @@ def default_workspace_dir(os_name: str | None = None, env: dict[str, str] | None
     environ = os.environ if env is None else env
     if target == "windows":
         base = environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
-        return Path(base) / "LuminaDesk" / "workspace"
+        return Path(base) / "LuminaDesk" / "config"
     if target == "macos":
         return Path.home() / "Library" / "Application Support" / "LuminaDesk"
     xdg_cfg = environ.get("XDG_CONFIG_HOME", "").strip()
@@ -66,13 +66,14 @@ def resolve_workspace_dir(
     os_name: str | None = None,
     env: dict[str, str] | None = None,
 ) -> Path:
-    """Resolve active v2 WORKSPACE_DIR (explicit arg > LUMINADESK_WORKSPACE_DIR > OS default)."""
+    """Resolve active v2 WORKSPACE_DIR (explicit arg > LUMINADESK_WORKSPACE_DIR > LUMINADESK_CONFIG_DIR > OS default)."""
     if workspace_dir is not None:
         return Path(workspace_dir).expanduser().resolve()
     environ = os.environ if env is None else env
-    override = environ.get("LUMINADESK_WORKSPACE_DIR", "").strip()
-    if override:
-        return Path(override).expanduser().resolve()
+    for key in ("LUMINADESK_WORKSPACE_DIR", "LUMINADESK_CONFIG_DIR"):
+        override = environ.get(key, "").strip()
+        if override:
+            return Path(override).expanduser().resolve()
     return default_workspace_dir(os_name=os_name, env=environ).resolve()
 
 
@@ -333,16 +334,22 @@ luminadesk reload
 """
 
 
+def _is_v2_json(path: Path) -> bool:
+    doc = read_json(path)
+    return isinstance(doc, dict) and doc.get("schema_version") == SCHEMA_VERSION
+
+
 def init_workspace(
     workspace_dir: str | Path | None = None,
     *,
     os_name: str | None = None,
     refresh_guide: bool = True,
 ) -> dict[str, Any]:
-    """Initialize a clean v2.0 WORKSPACE_DIR without overwriting existing v2 user files.
+    """Initialize a clean v2.0 WORKSPACE_DIR.
 
-    Never reads or migrates v1.0 legacy configs (per spec §10.1).
-    Returns a summary dictionary of created/preserved paths.
+    - Preserves existing v2.0 (schema_version == 2) user settings.json and layout.json.
+    - Never migrates or preserves legacy v1 configs: any non-v2 settings.json is cleanly
+      replaced with v2.0 defaults (per docs/specs/v2-modular-widgets.md §10.1).
     """
     ws = resolve_workspace_dir(workspace_dir, os_name=os_name)
     ws.mkdir(parents=True, exist_ok=True)
@@ -353,14 +360,14 @@ def init_workspace(
     preserved: list[str] = []
 
     settings_path = ws / "settings.json"
-    if settings_path.is_file():
+    if settings_path.is_file() and _is_v2_json(settings_path):
         preserved.append("settings.json")
     else:
         atomic_write_json(settings_path, copy.deepcopy(default_v2_settings()))
         created.append("settings.json")
 
     layout_path = ws / "layout.json"
-    if layout_path.is_file():
+    if layout_path.is_file() and _is_v2_json(layout_path):
         preserved.append("layout.json")
     else:
         atomic_write_json(layout_path, copy.deepcopy(default_v2_layout()))

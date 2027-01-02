@@ -512,6 +512,35 @@ def render_builtin_photo_info(
     }
 
 
+def render_builtin_library_health(
+    health: dict[str, Any] | None,
+    *,
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    """Optional opt-in adapter for builtin 'library_health' stream (spec §4.4)."""
+    ts = time.time() if now_ts is None else float(now_ts)
+    h = health or {}
+    severity = str(h.get("severity") or "ok").lower()
+    tone = "warning" if severity == "warning" else ("accent" if severity == "info" else "normal")
+    summary = str(h.get("summary") or "Library status unavailable")
+    rows = [
+        {"key": "LOCAL PHOTOS", "value": str(int(h.get("local_photos", 0))), "tone": "normal"},
+        {"key": "LOCAL VIDEOS", "value": str(int(h.get("local_videos", 0))), "tone": "normal"},
+        {"key": "PLACEHOLDERS", "value": str(int(h.get("cloud_placeholders", 0))), "tone": tone},
+    ]
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "render_mode": "declarative",
+        "updated_at": round(ts, 3),
+        "status": "ok" if h else "loading",
+        "header": {"title": "LIBRARY", "badge": {"text": severity.upper(), "tone": tone}},
+        "blocks": [
+            {"type": "text_block", "title": "Status", "body": summary[:160], "tone": tone},
+            {"type": "key_value_list", "rows": rows},
+        ],
+    }
+
+
 # ---------------------------------------------------------------------------
 # Lightweight JSONPath Evaluator & HTTP / Command Executors
 # ---------------------------------------------------------------------------
@@ -751,6 +780,8 @@ def run_widget_once(
             return render_builtin_now_playing(ctx.get("music"), now_ts=now_ts)
         if stream == "photo_focus":
             return render_builtin_photo_info(ctx.get("photo_focus"), size=size, now_ts=now_ts)
+        if stream == "library_health":
+            return render_builtin_library_health(ctx.get("library_health"), now_ts=now_ts)
         return make_error_output(str(manifest.get("id", "BUILTIN")), f"Unknown builtin stream '{stream}'.", updated_at=now_ts)
 
     if src_type == "http":
