@@ -71,6 +71,9 @@ LuminaDesk 就是為了解決這三件事而生：**不強迫你挑選「夠好�
 > **請幫我安裝並設定 `https://github.com/hank1224/LuminaDesk`，依照 [`AGENTS.md`](AGENTS.md)**  
 > **判斷我的作業系統（Windows 11、macOS 或 Linux），完成環境建置、相片來源綁定與驗證後啟動。**
 
+> [!IMPORTANT]
+> **Windows / Linux 前置條件**：本軟體的最佳體驗環境為 **iCloud 相片庫已全數離線下載至本機**（開啟高效率格式＋「永遠保留在此裝置上」）。詳細圖文設定請見 [Windows 平台說明](docs/platform-windows.md#icloud-for-windows-設定圖文教學) 與 [Linux 雙系統說明](docs/platform-linux.md#雙系統讀取-windows-icloud-ntfs-相片庫必要前置)；macOS 透過系統 PhotoKit 原生直讀，無須此步驟。
+
 <details>
 <summary>🔧 想自己手動安裝？（展開查看 Windows 11 / macOS / Linux 快速指令）</summary>
 
@@ -82,11 +85,7 @@ git clone https://github.com/hank1224/LuminaDesk.git
 cd LuminaDesk
 powershell -ExecutionPolicy Bypass -File .\scripts\install_windows.ps1
 ```
-雙擊右下角系統匣 LuminaDesk 圖示（或開始功能表 `LuminaDesk Settings`），將「Photo Folder」指向你的 iCloud Photos 資料夾即可。  
-**⚠️ iCloud for Windows 必看前置（30 秒不踩雷，詳細圖文見 [docs/platform-windows.md](docs/platform-windows.md#icloud-for-windows-設定圖文教學)）**：
-1. 在 iCloud 照片設定中確認勾選「**下載高效率格式照片和影片**」（保留 HEIC Display P3 ＋ Apple HDR 高光；有 HDR 螢幕或雙系統 Linux 建議一併勾選「**下載 HDR 影片**」）。
-2. 在檔案總管右鍵 `Photos` 資料夾 → 勾選「**永遠保留在此裝置上**」（避免切圖／播片卡頓與離線失效，也是雙系統 Linux 讀取的必要條件）。
-3. **切勿刪除資料夾內檔案**：iCloud 照片為**雙向同步**，在電腦端刪除照片會同步移除手機與雲端上的原檔（LuminaDesk 全程僅唯讀）。
+雙擊右下角系統匣 LuminaDesk 圖示（或開始功能表 `LuminaDesk Settings`），將「Photo Folder」指向已離線下載完成的 iCloud Photos 資料夾即可（詳細設定圖文見 [docs/platform-windows.md](docs/platform-windows.md#icloud-for-windows-設定圖文教學)）。
 
 #### macOS（Apple Silicon，僅需 Command Line Tools、免裝完整 Xcode）
 ```bash
@@ -104,7 +103,7 @@ cd LuminaDesk
 bash platforms/linux/scripts/install_linux.sh
 bash platforms/linux/scripts/start_linux.sh
 ```
-點擊 GNOME 頂部狀態列的 LuminaDesk 圖示即可開啟原生深色 GTK4 設定視窗，自由配置多螢幕模式、相片來源與液態玻璃風格。
+點擊 GNOME 頂部狀態列的 LuminaDesk 圖示即可開啟原生深色 GTK4 設定視窗，自由配置多螢幕模式、相片來源與液態玻璃風格；若採雙系統唯讀掛載 Windows NTFS iCloud 相片庫，請先於 Windows 端完成離線下載前置（見 [docs/platform-linux.md](docs/platform-linux.md#雙系統讀取-windows-icloud-ntfs-相片庫必要前置)）。
 
 </details>
 

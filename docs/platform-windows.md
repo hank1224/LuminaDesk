@@ -49,8 +49,13 @@ Windows 無法像 macOS 一樣透過 PhotoKit 直接讀取雲端圖庫，必須�
 
 這一步**不在 iCloud App 視窗內**，必須到 Windows 檔案總管操作：
 
-1. 打開 **檔案總管（File Explorer）**，前往步驟一設定的 `iCloud Photos` 上層資料夾，找到裡面的 **`Photos`** 資料夾。
-2. 在 **`Photos`** 資料夾上按 **滑鼠右鍵** → 勾選 **「永遠保留在此裝置上（Always keep on this device）」**。
+1. 打開 **檔案總管（File Explorer）**，前往步驟一設定的 `iCloud Photos` 上層資料夾，找到裡面的 **`Photos`（照片）** 資料夾。
+2. 在 **`Photos`（照片）** 資料夾上按 **滑鼠右鍵** → 點選 **「永遠保留在此裝置上（Always keep on this device）」** 直到左側出現勾選符號（如下圖）：
+
+   <p align="center">
+     <img src="../assets/demo/guide_icloud_offline_win.png" alt="Windows 檔案總管右鍵勾選 Always keep on this device 示意圖" width="380">
+   </p>
+
 3. 等待 Windows 與 iCloud 在背景把照片／影片下載至本機硬碟——你可以在檔案總管的「狀態」欄位確認進度：
    - ☁️ **藍色雲朵（僅在雲端）**：尚未下載，只是佔位連結（Windows 離線時無法讀取，Linux 雙系統則完全無法讀取）。
    - 🔄 **雙箭頭（同步中）**：正在下載至本機。

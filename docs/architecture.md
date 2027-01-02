@@ -12,7 +12,7 @@ flowchart TB
         C1["MediaLibrary & 1–6 張雜誌拼貼求解 + 64-bit dHash"]
         C2["空間漸層控制點（Spatial RBF Anchors）+ Material You WCAG AA"]
         C3["EXIF / 反地理編碼快取 / 氣象 (Open-Meteo, CWA, MOENV) / 警戒遲滯"]
-        C4["Canonical Contract: state.json + frame_<monitor>.json + ctrl/"]
+        C4["Canonical Contract: state.json + frame_<monitor>.json + library_health.json + ctrl/"]
     end
 
     subgraph Win["Windows 11 Native Shell（已完成）"]
@@ -74,6 +74,51 @@ flowchart TB
     - `download_progress`: `0..100`（選填，僅於 iCloud 原始影片背景下載中提供，每前進 ≥ 5% 更新 HUD 並隨換頁以 `PHImageManager.cancelImageRequest` 立即取消）。
     - HUD 右上角緊鄰 `HDR` 依四態呈現小標示：照片完整原檔 **`ORIGINAL`**、照片螢幕快取 **`CACHED`**（載入中 **`LOADING`**）、影片完整原檔 **`ORIGINAL`**、iCloud 串流影片 **`STREAM`**（原檔下載中 **`DL xx%`**）。
   - **macOS 專屬設定隔離**：僅 macOS 具 iCloud 快取／串流概念，設定視窗獨立出 **`iCloud Photos & Media Quality (macOS)`** 卡片集中管理 `prefer_local_cloud_assets` 與 `icloud_video_mode`（`"stream"` / `"original"`），不與跨平台通用設定混放。
+
+### 2.3 `library_health.json` 與無圖／雲端佔位檔過渡防呆規範（Windows & Linux 共通）
+
+Windows 與 Linux 皆仰賴本機實體檔案（macOS 則透過 PhotoKit 原生管理 iCloud）。為確保「主力全離線本機路徑零負擔」且在「尚未下載完成、忘記開離線保留、NTFS 未掛載或資料夾無可讀檔」時不卡頓、不黑屏、不偷吃頻寬，Windows 與 Linux 後端**必須共用** `core/collage_core.py` 的 `build_library_health()` 與 `WIN_CLOUD_PLACEHOLDER_MASK`，並遵守以下契約：
+
+#### A. 雲端佔位符辨識基準（唯讀、零喚回 I/O）
+- 共用 Win32 Cloud Filter 屬性遮罩（`core/collage_core.py`）：
+  - `WIN_ATTR_OFFLINE = 0x00001000`
+  - `WIN_ATTR_RECALL_ON_OPEN = 0x00040000`
+  - `WIN_ATTR_RECALL_ON_DATA_ACCESS = 0x00400000`
+- **Windows（`core/photoframe_win.py`）**：
+  - 掃描階段使用 `os.scandir()` + `st_file_attributes` 直接判定；**嚴禁對雲端佔位符呼叫 `open()`**（避免觸發 `cldflt.sys` 同步下載卡死），亦**嚴禁**自動執行 `attrib +P` 強制下載塞爆使用者磁碟。
+- **Linux 雙系統 NTFS（`platforms/linux/core/photoframe_linux.py`）**：
+  - 掃描階段首次以唯讀 `os.getxattr(path, "system.ntfs_attrib")` 探測是否為 `ntfs3` 掛載（解析 4-byte little-endian `uint32` 比對同一遮罩）；非 NTFS 檔案系統首次探測回傳 `OSError` 即關閉 xattr 檢查（零額外開銷）。
+  - 抽樣階段 `is_readable_media()` 先檢查 xattr 再試讀前 16 bytes，提前攔截 `ntfs3` / `ntfs-3g` 無法喚回的佔位檔，絕不送入 `libheif` / `ffprobe`，亦絕不寫入 NTFS 掛載槽。
+
+#### B. 四種媒體庫狀態與過渡防呆矩陣
+
+| 媒體庫狀態 | 條件 | 後端處理規範（Win / Linux） | `severity` 與呈現方式 |
+| :--- | :--- | :--- | :--- |
+| **1. 全本機就緒（主力）** | `local_total > 0` 且 `cloud_placeholders == 0` | 全速輪播；零背景高頻重掃（Linux 1800s，Windows 僅路徑變更／reload 重掃） | `"ok"`：Settings UI 顯示就緒檔數摘要 |
+| **2. 部分下載中（混雜佔位檔）** | `local_total > 0` 且 `cloud_placeholders > 0` | 僅將本機實體檔放入抽樣池、安全略過佔位符；啟動較短背景重掃（Win 60s / Linux 120s）自動納入新下載完成的檔案 | `"warning"`：寫入 `library_health.json` ＋ 單次去重日誌 ＋ Settings UI 警示提示開啟「永遠保留在此裝置上」 |
+| **3. 無可讀檔／全為佔位檔／資料夾缺失** | `local_total == 0`（含 100% 雲端佔位檔、空資料夾或 NTFS 尚未掛載） | **不得黑屏或反覆崩潰**：daemon 模式自動優雅退回內建 `assets/demo/photos`（`using_demo_fallback: true`）並定期重掃（Win 60s / Linux 120s）；一旦偵測到本機實體檔即清空預取快取並立即無縫切回真實相片庫 | `"warning"`：同上，明確告知目前暫用示範圖庫與修復方式 |
+| **4. iCloud 疑似未開高效率格式** | 路徑含 `icloud`（不分大小寫）且 `jpg_count >= 10`、`heic_count == 0` | 正常播放現有 JPEG，不阻擋運作（非 iCloud 一般純 JPEG 資料夾**不得誤報**） | `"info"`（不覆蓋既有 `"warning"`）：Settings UI 溫和提示開啟 iCloud「下載高效率格式照片和影片」 |
+
+> **桌面美感紅線**：所有健康狀態與提醒僅寫入快取 `library_health.json`、系統日誌（同狀態去重不洗版）與 Settings 視窗內嵌提示列，**嚴禁在桌面 HUD 疊加警示橫幅**。
+
+#### C. `library_health.json` 欄位格式
+```json
+{
+  "source_dir": "D:\\Photos\\iCloud Photos\\Photos",
+  "folder_exists": true,
+  "local_photos": 3420,
+  "local_videos": 412,
+  "cloud_placeholders": 0,
+  "heic_count": 2980,
+  "jpg_count": 440,
+  "using_demo_fallback": false,
+  "truncated": false,
+  "severity": "ok",
+  "summary": "Ready: 3,420 local photos (2,980 HEIC) · 412 videos",
+  "warnings": [],
+  "updated_at": 1798869691.1
+}
+```
 
 ---
 
