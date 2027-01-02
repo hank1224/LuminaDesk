@@ -181,14 +181,13 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: Combine and verify SHA256SUMS.txt
+      - name: Verify downloaded artifacts against build SHA-256
         working-directory: release-assets
         run: |
           ls -lh
-          cat *.sha256 | sort -k2 > SHA256SUMS.txt
-          cat SHA256SUMS.txt
-          sha256sum -c SHA256SUMS.txt
-          rm -f *.sha256
+          cat *.sha256 | sort -k2 | tee /tmp/verified_sha256.txt
+          sha256sum -c /tmp/verified_sha256.txt
+          rm -f *.sha256 /tmp/verified_sha256.txt
 
       - name: Generate Release Notes
         working-directory: release-assets
@@ -210,7 +209,6 @@ jobs:
           | **Windows 11** | 24H2 / 26H2+（Smart App Control 相容） | \`${WIN_FILE}\` | 解壓後雙擊 \`Install-LuminaDesk.cmd\`（裝完可刪除下載資料夾） |
           | **macOS** | macOS 14+ / 26+（Apple Silicon \`arm64\`） | \`${MAC_FILE}\` | 打開 DMG 拖曳 \`LuminaDesk.app\` 至 \`Applications\` |
           | **Linux** | GNOME Shell 46–50 Wayland（Ubuntu / Fedora / Arch） | \`${LIN_FILE}\` | 解壓執行 \`./install.sh\`（獨立安裝，裝完可刪除下載資料夾） |
-          | **雜湊校驗檔** | 全平台 | \`SHA256SUMS.txt\` | 用於驗證上方所有壓縮檔 SHA-256 完整性 |
 
           ---
 
@@ -233,15 +231,13 @@ jobs:
             \`\`\`
             - 雙系統唯讀掛載 Windows NTFS iCloud 相片庫時，請先於 Windows 端完成「永遠保留在此裝置上」並等待實心綠勾（詳見 [Linux 雙系統說明](https://github.com/${GITHUB_REPOSITORY}/blob/main/docs/platform-linux.md#雙系統讀取-windows-icloud-ntfs-相片庫必要前置)）。
 
-          ### SHA-256 完整性驗證
-          \`\`\`bash
-          sha256sum -c SHA256SUMS.txt
-          \`\`\`
+          ### 完整性驗證
+          GitHub Releases 已為上方每個檔案原生提供內建 **SHA-256** 摘要（頁面資產列表旁可直接檢視與複製，亦可用 \`gh release view ${RELEASE_VERSION} --json assets --jq '.assets[] | "\\(.name)  \\(.digest)"'\` 查詢）。
           EOF
 
       - name: Create or update GitHub Release
         run: |
-          ASSETS=(release-assets/LuminaDesk-* release-assets/SHA256SUMS.txt)
+          ASSETS=(release-assets/LuminaDesk-*)
           if gh release view "${RELEASE_VERSION}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             echo "Updating existing release ${RELEASE_VERSION} to target ${GITHUB_SHA}..."
             gh release edit "${RELEASE_VERSION}" \
@@ -252,6 +248,8 @@ jobs:
             gh release upload "${RELEASE_VERSION}" "${ASSETS[@]}" \
               --repo "${GITHUB_REPOSITORY}" \
               --clobber
+            gh release delete-asset "${RELEASE_VERSION}" SHA256SUMS.txt \
+              --repo "${GITHUB_REPOSITORY}" --yes 2>/dev/null || true
           else
             DRAFT_FLAG=()
             if [[ "${IS_DRAFT}" == "true" ]]; then

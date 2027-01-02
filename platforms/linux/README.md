@@ -84,7 +84,7 @@ bash platforms/linux/scripts/pack_release_linux.sh --version v1.0.0
 
 會於 `dist/`（已加入 `.gitignore`）輸出：
 - `LuminaDesk-v1.0.0-linux-gnome.tar.gz`（約 2.5–3 MB，僅含 Linux 執行檔、GNOME 擴充、示範圖、授權與外層 `./install.sh` / `./uninstall.sh` 入口，**絕不含**本機 `settings.json` / `api_keys.json`）
-- `LuminaDesk-v1.0.0-linux-gnome.tar.gz.sha256`（可彙整進 Release 附件 `SHA256SUMS.txt`）
+- `LuminaDesk-v1.0.0-linux-gnome.tar.gz.sha256`（本機建置校驗用；GitHub Releases 上傳後亦會自動內建原生 SHA-256 摘要）
 
 ### Release 頁面建議呈現版型（備用範本）
 

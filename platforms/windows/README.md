@@ -78,7 +78,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\pack_release_windows.ps1 -Ver
 
 會於 `dist\`（已加入 `.gitignore`）輸出：
 - `LuminaDesk-v1.0.0-windows.zip`（約 12 MB，僅含 Windows 執行檔、HLSL Shader、內嵌中英字型、示範圖、已簽章 `AMDFamily17.bin`、設定範本、授權與外層雙擊入口 `Install-LuminaDesk.cmd` / `Uninstall-LuminaDesk.cmd` / `README-QuickStart.txt`，**絕不含**本機 `settings.json`、`api_keys.json` 或 `.venv`）
-- `LuminaDesk-v1.0.0-windows.zip.sha256`（與 Linux `sha256sum` 格式相容，可直接彙整進 `SHA256SUMS.txt`）
+- `LuminaDesk-v1.0.0-windows.zip.sha256`（本機建置校驗用；GitHub Releases 上傳後亦會自動內建原生 SHA-256 摘要）
 
 ### v1.0 封裝路線評估（Portable ZIP vs 簽章 MSIX / `winget`）
 
@@ -87,7 +87,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\pack_release_windows.ps1 -Ver
 | **Portable Release ZIP + 官方簽章 Python 3.12（`pack_release_windows.ps1`）** | ✅ 100% 通過（無未簽章 `.exe`/`.dll`） | 零憑證成本、GitHub Actions 可自動驗證 | **v1.0 主力方案**：解壓雙擊 `Install-LuminaDesk.cmd` 即可安裝至 `%LOCALAPPDATA%\LuminaDesk\app`，安裝完即可刪除下載資料夾 |
 | **未簽章打包 `.exe`（PyInstaller / Inno Setup / NSIS）** | ❌ 遭 SAC 直接封鎖（`0xc0e90002`） | — | **明確排除**：違反 SAC 合規紅線 |
 | **簽章 MSIX / Microsoft Store** | ✅ 商店／Trusted Signing 簽章通過 | 需 Microsoft Store 帳號審核或 Azure Trusted Signing 付費憑證；且需配置 `runFullTrust` 與非虛擬化檔案存取以相容 `Progman` 桌面掛載與任意磁碟 iCloud 相片路徑 | **v1.x 未來擴充**：待 v1.0 穩定且具備正式簽章管道時再行評估 |
-| **`winget` Community Manifest** | 視上游安裝包簽章而定 | 可在 v1.0 GitHub Release 與 `SHA256SUMS.txt` 正式發佈後提交 `winget-pkgs` | **v1.x 搭配 MSIX 或正式 Release 後評估** |
+| **`winget` Community Manifest** | 視上游安裝包簽章而定 | 可在 v1.0 GitHub Release 正式發佈後搭配內建 SHA-256 摘要提交 `winget-pkgs` | **v1.x 搭配 MSIX 或正式 Release 後評估** |
 
 ### 未來 CPU 溫度感測擴充評估
 
