@@ -325,12 +325,27 @@ Core engine binaries, shaders, and signed files live in a separate read-only ins
 - `text_block` (`title`, `body` max 3 lines, `tone`)
 - `action_row` (`buttons` up to 2 using whitelisted actions: `core.photo_next`, `core.photo_toggle_audio`, `core.photo_toggle_pause`, `core.widget_refresh`, `core.open_url`)
 
-## 5. Mandatory Self-Check CLI (Run After Every Edit)
+## 5. Design Safety Rails ("A Quiet Wall of Returning Memories")
+LuminaDesk is an ambient memory wall — **personal photos are the protagonist; widgets whisper quietly beside them**. Follow these guardrails whenever creating or editing a widget:
+1. **Density cap**: Keep `small` (1x1) to 1 hero metric, `medium` (2x1) to 1–2 metrics or 2–3 key/value rows, and `large` (2x2) to at most 3–4 blocks. Avoid cramming dense dashboard tables onto a photo wallpaper.
+2. **Quiet signal badges**: Do **not** render a header badge when everything is normal (`NORMAL`, `ONLINE`, `OK`). Reserve badges for states that genuinely need attention (`HIGH`, `CRITICAL`, `OFFLINE`, `HDR`, `PLAYING`).
+3. **Skip redundant headers**: If the value speaks for itself (like a big clock `18:11`), omit an obvious title like `"CLOCK"`.
+4. **Honest affordances**: Only include an `action_row` button when that action is meaningful right now — never leave dead or decorative buttons on a card.
+5. **Caring error & empty states**: On transient fetch failures, keep your last good output with `"status": "stale"` instead of wiping the card. Write calm, blame-free copy (`"Waiting to reconnect"`, `"Music appears here when playing"`), never harsh `"ERROR"` shouts.
+6. **Track B (`custom_image`) native look**: Render on a **transparent RGBA background**, respect inner breathing padding, and read the runtime-injected design tokens (`LUMINADESK_CARD_W`, `LUMINADESK_CARD_H`, `LUMINADESK_SCALE`, `LUMINADESK_SAFE_PAD`, `LUMINADESK_THEME_MODE`, `LUMINADESK_COLOR_TEXT`, `LUMINADESK_COLOR_MUTED`, `LUMINADESK_COLOR_ACCENT`) instead of hardcoding neon colors or opaque boxes.
+
+## 6. Mandatory Self-Check CLI (Run After Every Edit)
 ```bash
 luminadesk validate-layout
 luminadesk validate-widget <widget_id>
 luminadesk reload
 ```
+
+## 7. Optional: Recommended Community Design Skills (Not Required)
+The guardrails above work out of the box with any Coding Agent. If you want your own Coding Agent to have even deeper UX, emotional copy, and motion-craft instincts across projects, you may optionally install these curated skills in your local agent environment (requires Node.js):
+- `interaction-design` (`npx skills add ans-4175/interaction-design-skills`) — UX laws (Fitts, Hick, Norman, Gestalt) & flow audits.
+- `interfaces-that-feel` (`npx skills add https://github.com/owl-listener/designer-skills --skill interfaces-that-feel`) — warm, blame-free microcopy & emotional pacing.
+- `emil-design-eng` & `apple-design` (`npx skills add emilkowalski/skills --skill emil-design-eng --skill apple-design`) — restrained motion, optical alignment, and translucent surface craft.
 """
 
 

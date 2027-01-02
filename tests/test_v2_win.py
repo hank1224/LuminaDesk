@@ -371,3 +371,26 @@ def test_agent_dogfooding_two_custom_widgets_end_to_end(tmp_path, capsys):
     assert v2_cli.main(["reload", "--cache", str(cache_dir), "--json"]) == 0
     capsys.readouterr()
     assert (cache_dir / "reload.req").is_file()
+
+
+def test_honest_affordance_and_grid_editor_presets():
+    import grid_editor_ui as ge_ui
+
+    # Honest Affordance Guard: passive display cards never lift; clickable cards do
+    assert gs_win._is_v2_widget_interactive({"on_click": None, "action_rects": []}) is False
+    assert gs_win._is_v2_widget_interactive({"on_click": {"type": "core.open_url"}, "action_rects": []}) is True
+    assert gs_win._is_v2_widget_interactive({"on_click": None, "action_rects": [{"id": "next"}]}) is True
+
+    # All 4 quiet layout presets solve with zero warnings across multiple real monitor dimensions
+    monitors = [
+        {"connector": "DISPLAY1", "primary": True, "physical_w": 2560, "physical_h": 1440, "scale": 1.25, "taskbar_h": 60},
+        {"connector": "DISPLAY2", "primary": False, "physical_w": 1920, "physical_h": 1080, "scale": 1.0, "taskbar_h": 48},
+        {"connector": "LAPTOP", "primary": True, "physical_w": 1920, "physical_h": 1080, "scale": 1.25, "taskbar_h": 60},
+    ]
+    for mon in monitors:
+        grid = gsolver.compute_grid_metrics(mon, os_name="windows")
+        for preset in ("left_quiet", "right_dock", "bottom_bar", "full_bleed"):
+            mcfg = ge_ui.build_layout_preset(preset, grid)
+            solved = gsolver.solve_monitor_layout(mon, mcfg, os_name="windows")
+            assert solved["warnings"] == [], f"{mon['connector']} {preset}: {solved['warnings']}"
+            assert solved["scrim_max_alpha"] == 0.0

@@ -444,3 +444,179 @@ def test_v2_cli_end_to_end(tmp_path, capsys):
     rel_out = json.loads(capsys.readouterr().out)
     assert Path(rel_out["reload_req"]).is_file()
     assert Path(rel_out["ctrl_cmd"]).is_file()
+
+
+# ---------------------------------------------------------------------------
+# 8. Design Safety Rails (docs/DESIGN.md): Quiet Signals, Stale Protection,
+#    Track B Design Tokens, and Push-Aside Reflow Preview
+# ---------------------------------------------------------------------------
+
+def test_design_rails_quiet_badges_clock_purity_and_context_photo_buttons():
+    # 1. Clock omits redundant "CLOCK" header and year line
+    clk = wr.render_builtin_clock(now_ts=1798682935.0)
+    assert "header" not in clk
+    assert "sub" not in clk["blocks"][0]["items"][0]
+
+    # 2. System omits nominal NORMAL badge; raises HIGH/CRITICAL only on alerts; adds sparkline on large
+    st_ok = {
+        "cpu": 12.0,
+        "ram": {"used": 8 * 1024**3, "total": 32 * 1024**3, "percent": 25.0},
+        "gpu": {"percent": 4.0, "celsius": 32.0, "vram_used": 1024**3, "vram_total": 8 * 1024**3, "vram_percent": 12.5},
+        "temperature": {"celsius": 45.0},
+        "alerts": {"cpu": "normal", "ram": "normal", "temperature": "normal"},
+    }
+    sys_large = wr.render_builtin_system_telemetry(st_ok, size="large", cpu_history=[8, 11, 14, 12], now_ts=100.0)
+    assert "badge" not in sys_large["header"]
+    assert len(sys_large["blocks"]) == 3 and sys_large["blocks"][2]["type"] == "sparkline"
+
+    st_warn = dict(st_ok, alerts={"cpu": "warning", "ram": "normal", "temperature": "normal"})
+    sys_warn = wr.render_builtin_system_telemetry(st_warn, size="large", now_ts=100.0)
+    assert sys_warn["header"]["badge"]["text"] == "HIGH"
+
+    # 3. Network omits ONLINE when up, surfaces OFFLINE when down
+    net_up = wr.render_builtin_network({"network": {"interface": "Ethernet", "up": True, "rx": 1024, "tx": 512}}, now_ts=100.0)
+    assert "badge" not in net_up["header"]
+    net_dn = wr.render_builtin_network({"network": {"interface": "Ethernet", "up": False, "rx": 0, "tx": 0}}, now_ts=100.0)
+    assert net_dn["header"]["badge"]["text"] == "OFFLINE"
+
+    # 4. Now Playing omits IDLE badge when quiet and uses invitational empty copy
+    np_idle = wr.render_builtin_now_playing({}, now_ts=100.0)
+    assert "badge" not in np_idle["header"]
+    assert "appears here" in np_idle["blocks"][0]["body"].lower()
+
+    # 5. Photo Info uses Pause/Resume on static photos (no fake Sound Off) and Mute/Unmute on audible videos
+    ph_static = wr.render_builtin_photo_info({"date": "Jan 2, 2027", "is_video": False, "has_audible_media": False, "is_paused": False}, now_ts=100.0)
+    btns_static = ph_static["blocks"][-1]["buttons"]
+    assert btns_static[1]["label"] == "Pause"
+    assert btns_static[1]["action"]["type"] == "core.photo_toggle_pause"
+
+    ph_vid = wr.render_builtin_photo_info({"date": "Jan 2, 2027", "is_video": True, "has_audible_media": True, "is_muted": True}, now_ts=100.0)
+    btns_vid = ph_vid["blocks"][-1]["buttons"]
+    assert btns_vid[1]["label"] == "Unmute"
+    assert btns_vid[1]["action"]["type"] == "core.photo_toggle_audio"
+
+
+def test_caring_stale_degradation_preserves_last_good_output(tmp_path):
+    ws_dir = tmp_path / "workspace"
+    cache_dir = tmp_path / "cache"
+    wp.init_workspace(ws_dir, os_name="windows")
+
+    wdir = ws_dir / "widgets" / "user.flaky_http"
+    wdir.mkdir(parents=True)
+    wp.atomic_write_json(
+        wdir / "widget.json",
+        {
+            "schema_version": 2,
+            "id": "user.flaky_http",
+            "name": "Flaky HTTP",
+            "version": "1.0.0",
+            "author": "tester",
+            "platforms": ["windows", "macos", "linux"],
+            "supported_sizes": ["medium"],
+            "render_mode": "declarative",
+            "refresh_seconds": 30,
+            "timeout_seconds": 5,
+            "source": {
+                "type": "http",
+                "url": "https://example.invalid/data",
+                "mapping": {"title": "METRIC", "primary_metric": "$.val", "subtitle": "ok"},
+            },
+        },
+    )
+
+    calls = {"n": 0}
+
+    def flaky_fetch(url, headers, timeout):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return json.dumps({"val": 42}).encode("utf-8")
+        raise RuntimeError("transient timeout")
+
+    sched = wr.WidgetScheduler(ws_dir, cache_dir, os_name="windows", http_fetcher=flaky_fetch)
+    try:
+        sched.register_instances([{"instance_id": "flaky_1", "widget_id": "user.flaky_http", "size": "medium"}])
+        sched.tick(now=0.0)
+        sched.wait_inflight(timeout=5.0)
+        first = sched.snapshot()["flaky_1"]
+        assert first["status"] == "ok" and first["blocks"][0]["items"][0]["value"] == "42"
+
+        # Force second refresh that fails -> must preserve "42" with status="stale" instead of wiping card!
+        sched.request_refresh("flaky_1")
+        sched.tick(now=40.0)
+        sched.wait_inflight(timeout=5.0)
+        second = sched.snapshot()["flaky_1"]
+        assert second["status"] == "stale"
+        assert second["blocks"][0]["items"][0]["value"] == "42"
+        assert sched.failure_counts()["flaky_1"] == 1
+    finally:
+        sched.shutdown()
+
+
+def test_track_b_design_token_env_injection_and_customize_guide(tmp_path):
+    ws_dir = tmp_path / "workspace"
+    wp.init_workspace(ws_dir, os_name="windows")
+    guide_txt = (ws_dir / "CUSTOMIZE.md").read_text(encoding="utf-8")
+    assert "Design Safety Rails" in guide_txt
+    assert "LUMINADESK_COLOR_ACCENT" in guide_txt
+    assert "Optional: Recommended Community Design Skills" in guide_txt
+
+    wdir = ws_dir / "widgets" / "user.env_probe"
+    wdir.mkdir(parents=True)
+    (wdir / "probe.py").write_text(
+        "import json, os\n"
+        "out = {\n"
+        "  'schema_version': 2, 'render_mode': 'declarative', 'updated_at': 10.0, 'status': 'ok',\n"
+        "  'blocks': [{'type': 'text_block', 'title': os.environ['LUMINADESK_CARD_W'] + 'x' + os.environ['LUMINADESK_CARD_H'],\n"
+        "              'body': os.environ['LUMINADESK_COLOR_ACCENT'] + ' ' + os.environ['LUMINADESK_SAFE_PAD']}]\n"
+        "}\n"
+        "print(json.dumps(out))\n",
+        encoding="utf-8",
+    )
+    manifest = {
+        "schema_version": 2,
+        "id": "user.env_probe",
+        "name": "Env Probe",
+        "version": "1.0.0",
+        "author": "tester",
+        "platforms": ["windows", "macos", "linux"],
+        "supported_sizes": ["medium"],
+        "render_mode": "declarative",
+        "refresh_seconds": 10,
+        "timeout_seconds": 5,
+        "source": {"type": "command", "argv": [sys.executable, "probe.py"]},
+    }
+    tokens = wr.build_design_token_env({"w": 460, "h": 215, "scale": 1.25, "corner_radius_px": 28}, {"accent": "74B9FF", "mode": "dark"})
+    out = wr.execute_command_source(manifest, widget_dir=wdir, design_tokens=tokens)
+    assert out["status"] == "ok"
+    assert out["blocks"][0]["title"] == "460x215"
+    assert "#74B9FF" in out["blocks"][0]["body"]
+
+
+def test_preview_widget_drop_push_aside_and_photo_wall_guard():
+    mon = {"connector": "DISPLAY1", "primary": True, "physical_w": 2560, "physical_h": 1440, "scale": 1.25, "taskbar_h": 60}
+    grid = gs.compute_grid_metrics(mon, os_name="windows")
+    mon_cfg = {
+        "enabled": True,
+        "reserved_zones": [],
+        "photo_wall": {"enabled": True, "col": 2, "row": 0, "w": 8, "h": 5, "max_cards_override": None},
+        "widgets": [
+            {"instance_id": "clock_1", "widget_id": "builtin.clock", "size": "medium", "col": 0, "row": 0},
+            {"instance_id": "weather_1", "widget_id": "builtin.weather", "size": "medium", "col": 0, "row": 1},
+            {"instance_id": "photo_1", "widget_id": "builtin.photo_info", "size": "medium", "col": 0, "row": 4},
+        ],
+    }
+
+    # Dropping clock_1 directly onto weather_1 (0, 1) must push weather_1 smoothly to nearest free row (0, 0 or 0, 2)
+    res_ok = gs.preview_widget_drop(mon_cfg, grid, "clock_1", 0, 1)
+    assert res_ok["valid"] is True
+    assert len(res_ok["displaced"]) == 1
+    assert res_ok["displaced"][0]["instance_id"] == "weather_1"
+    # Verify resulting layout solves cleanly with 0 warnings and all 3 widgets visible
+    check_cfg = dict(mon_cfg, widgets=res_ok["widgets"])
+    solved = gs.solve_monitor_layout(mon, check_cfg, os_name="windows")
+    assert solved["warnings"] == [] and len(solved["widgets"]) == 3
+
+    # Dropping clock_1 onto photo_wall (col=3) MUST be refused without mutating widgets
+    res_blocked = gs.preview_widget_drop(mon_cfg, grid, "clock_1", 3, 0)
+    assert res_blocked["valid"] is False
+    assert res_blocked["reason"] == "blocked_by_photo_wall_or_reserved"

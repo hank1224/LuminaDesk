@@ -655,3 +655,205 @@ def solve_layout(
         },
         "monitors": results,
     }
+
+
+def _build_hard_obstacle_grid(
+    mon_cfg: dict[str, Any],
+    cols: int,
+    rows: int,
+) -> list[list[bool]]:
+    """Mark reserved_zones and enabled photo_wall cells as hard obstacles."""
+    occ = [[False] * cols for _ in range(rows)]
+    for z in (mon_cfg.get("reserved_zones") or []):
+        if not isinstance(z, dict):
+            continue
+        zc, zr, zw, zh = z.get("col"), z.get("row"), z.get("w"), z.get("h")
+        if all(isinstance(v, int) and not isinstance(v, bool) for v in (zc, zr, zw, zh)):
+            x0, y0 = max(0, zc), max(0, zr)
+            x1, y1 = min(cols, zc + zw), min(rows, zr + zh)
+            if x1 > x0 and y1 > y0:
+                _mark_occupied(occ, x0, y0, x1 - x0, y1 - y0)
+
+    pw = mon_cfg.get("photo_wall")
+    if isinstance(pw, dict) and pw.get("enabled", True):
+        pwc, pwr, pww, pwh = pw.get("col", 0), pw.get("row", 0), pw.get("w", cols), pw.get("h", rows)
+        if all(isinstance(v, int) and not isinstance(v, bool) for v in (pwc, pwr, pww, pwh)):
+            x0, y0 = max(0, pwc), max(0, pwr)
+            x1, y1 = min(cols, pwc + pww), min(rows, pwr + pwh)
+            if x1 > x0 and y1 > y0:
+                _mark_occupied(occ, x0, y0, x1 - x0, y1 - y0)
+    return occ
+
+
+def find_first_free_slot(
+    mon_cfg: dict[str, Any],
+    grid: dict[str, Any],
+    w: int,
+    h: int,
+    *,
+    preferred_col: int = 0,
+    preferred_row: int = 0,
+    exclude_instance_id: str | None = None,
+) -> tuple[int, int] | None:
+    """Find the closest non-overlapping (col, row) for a (w x h) widget."""
+    cols = int(grid["cols"])
+    rows = int(grid["rows"])
+    if w < 1 or h < 1 or w > cols or h > rows:
+        return None
+    occ = _build_hard_obstacle_grid(mon_cfg, cols, rows)
+    for entry in (mon_cfg.get("widgets") or []):
+        if not isinstance(entry, dict):
+            continue
+        if exclude_instance_id and str(entry.get("instance_id") or "") == exclude_instance_id:
+            continue
+        span = resolve_widget_span(entry)
+        wc, wr = entry.get("col"), entry.get("row")
+        if span is None or not (isinstance(wc, int) and isinstance(wr, int)):
+            continue
+        if 0 <= wc and 0 <= wr and wc + span[0] <= cols and wr + span[1] <= rows:
+            _mark_occupied(occ, wc, wr, span[0], span[1])
+
+    best: tuple[float, int, int] | None = None
+    for r in range(rows - h + 1):
+        for c in range(cols - w + 1):
+            if _cell_free(occ, c, r, w, h, cols, rows):
+                dist = math.hypot(c - preferred_col, r - preferred_row)
+                cand = (dist, r, c)
+                if best is None or cand < best:
+                    best = cand
+    return (best[2], best[1]) if best is not None else None
+
+
+def preview_widget_drop(
+    mon_cfg: dict[str, Any],
+    grid: dict[str, Any],
+    moving_instance_id: str,
+    target_col: int,
+    target_row: int,
+    *,
+    new_size: str | None = None,
+    new_w: int | None = None,
+    new_h: int | None = None,
+) -> dict[str, Any]:
+    """Compute snap landing & gentle neighbor push-aside reflow for interactive Grid editing.
+
+    Strictly respects reserved_zones and photo_wall boundaries. Never mutates mon_cfg.
+    Returns:
+      {
+        "valid": bool,
+        "reason": str,
+        "target": {"col": int, "row": int, "w": int, "h": int},
+        "displaced": [{"instance_id": str, "from": [c, r], "to": [c, r]}],
+        "widgets": [updated widget dicts...]
+      }
+    """
+    cols = int(grid["cols"])
+    rows = int(grid["rows"])
+    orig_widgets = [dict(w) for w in (mon_cfg.get("widgets") or []) if isinstance(w, dict)]
+    moving = next((w for w in orig_widgets if str(w.get("instance_id") or "") == moving_instance_id), None)
+    if moving is None:
+        return {"valid": False, "reason": "widget_not_found", "target": None, "displaced": [], "widgets": orig_widgets}
+
+    probe = dict(moving)
+    if new_size is not None:
+        probe["size"] = new_size
+        if new_size == "custom" and new_w is not None and new_h is not None:
+            probe["w"] = int(new_w)
+            probe["h"] = int(new_h)
+        elif new_size in STANDARD_WIDGET_SIZES:
+            probe.pop("w", None)
+            probe.pop("h", None)
+
+    span = resolve_widget_span(probe)
+    if span is None:
+        return {"valid": False, "reason": "invalid_size", "target": None, "displaced": [], "widgets": orig_widgets}
+    mw, mh = span
+    if mw > cols or mh > rows:
+        return {"valid": False, "reason": "exceeds_grid", "target": None, "displaced": [], "widgets": orig_widgets}
+
+    tc = _clamp_int(target_col, 0, cols - mw)
+    tr = _clamp_int(target_row, 0, rows - mh)
+    target_box = {"col": tc, "row": tr, "w": mw, "h": mh}
+
+    hard_occ = _build_hard_obstacle_grid(mon_cfg, cols, rows)
+    if not _cell_free(hard_occ, tc, tr, mw, mh, cols, rows):
+        return {
+            "valid": False,
+            "reason": "blocked_by_photo_wall_or_reserved",
+            "target": target_box,
+            "displaced": [],
+            "widgets": orig_widgets,
+        }
+
+    # Lock moving widget at target; partition siblings into stationary vs colliding
+    occ = [row[:] for row in hard_occ]
+    _mark_occupied(occ, tc, tr, mw, mh)
+
+    stationary: list[dict[str, Any]] = []
+    colliding: list[tuple[dict[str, Any], int, int]] = []
+    for entry in orig_widgets:
+        if str(entry.get("instance_id") or "") == moving_instance_id:
+            continue
+        sp = resolve_widget_span(entry)
+        ec, er = entry.get("col"), entry.get("row")
+        if sp is None or not (isinstance(ec, int) and isinstance(er, int)):
+            stationary.append(dict(entry))
+            continue
+        ew, eh = sp
+        if ec >= 0 and er >= 0 and ec + ew <= cols and er + eh <= rows and _cell_free(occ, ec, er, ew, eh, cols, rows):
+            _mark_occupied(occ, ec, er, ew, eh)
+            stationary.append(dict(entry))
+        else:
+            colliding.append((dict(entry), ew, eh))
+
+    # Relocate each colliding sibling to its nearest free slot (push-aside reflow)
+    displaced_info: list[dict[str, Any]] = []
+    relocated_map: dict[str, dict[str, Any]] = {}
+    for sib, sw, sh in colliding:
+        oc = int(sib.get("col", 0))
+        orow = int(sib.get("row", 0))
+        best: tuple[float, int, int] | None = None
+        for r in range(rows - sh + 1):
+            for c in range(cols - sw + 1):
+                if _cell_free(occ, c, r, sw, sh, cols, rows):
+                    dist = math.hypot(c - oc, r - orow)
+                    cand = (dist, r, c)
+                    if best is None or cand < best:
+                        best = cand
+        if best is None:
+            return {
+                "valid": False,
+                "reason": "no_space_for_displaced",
+                "target": target_box,
+                "displaced": [],
+                "widgets": orig_widgets,
+            }
+        _, nr, nc = best
+        _mark_occupied(occ, nc, nr, sw, sh)
+        moved_sib = dict(sib)
+        moved_sib["col"] = nc
+        moved_sib["row"] = nr
+        iid = str(moved_sib.get("instance_id") or "")
+        relocated_map[iid] = moved_sib
+        displaced_info.append({"instance_id": iid, "from": [oc, orow], "to": [nc, nr]})
+
+    updated_widgets: list[dict[str, Any]] = []
+    for entry in orig_widgets:
+        iid = str(entry.get("instance_id") or "")
+        if iid == moving_instance_id:
+            updated_moving = dict(probe)
+            updated_moving["col"] = tc
+            updated_moving["row"] = tr
+            updated_widgets.append(updated_moving)
+        elif iid in relocated_map:
+            updated_widgets.append(relocated_map[iid])
+        else:
+            updated_widgets.append(dict(entry))
+
+    return {
+        "valid": True,
+        "reason": "",
+        "target": target_box,
+        "displaced": displaced_info,
+        "widgets": updated_widgets,
+    }

@@ -26,6 +26,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "core"))
 
 import collector_win as col  # noqa: E402
+import grid_editor_ui as ge_ui  # noqa: E402
 import photoframe_win as pf  # noqa: E402
 import widget_runtime as wr  # noqa: E402
 import workspace_paths as wp  # noqa: E402
@@ -559,11 +560,15 @@ def open_settings_window(
         status_lbl.configure(fg=SUCCESS)
         status_var.set("Signaled hot-reload for layout.json & widgets.")
 
+    def _open_grid_arranger():
+        ge_ui.open_grid_editor(win, config_dir=cfg_dir, cache_dir=cache, on_saved=_refresh_v2_summary)
+
     r_v2_btns = ttk.Frame(c_v2, style="Card.TFrame")
     r_v2_btns.pack(fill="x", pady=(2, 0))
+    ttk.Button(r_v2_btns, text="Arrange Grid & Widgets…", style="Accent.TButton", command=_open_grid_arranger).pack(side="left", padx=(0, 8))
     ttk.Button(r_v2_btns, text="Open Workspace", style="Dark.TButton", command=_open_workspace_folder).pack(side="left", padx=(0, 6))
     ttk.Button(r_v2_btns, text="Init v2 Workspace", style="Dark.TButton", command=_init_v2_ws).pack(side="left", padx=(0, 6))
-    ttk.Button(r_v2_btns, text="Reload Layout & Widgets", style="Dark.TButton", command=_reload_v2_now).pack(side="left")
+    ttk.Button(r_v2_btns, text="Reload", style="Dark.TButton", command=_reload_v2_now).pack(side="left")
     _refresh_v2_summary()
 
     # ---- Footer Actions ----

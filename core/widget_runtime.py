@@ -12,7 +12,9 @@ Implements docs/specs/v2-modular-widgets.md §6.2–§6.4, §7, §9, and §11:
 """
 from __future__ import annotations
 
+from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
+import copy
 import datetime as dt
 import json
 import math
@@ -173,8 +175,43 @@ def _alert_to_tone(level: str | None) -> str:
     return "normal"
 
 
+def _norm_hex(val: Any, fallback: str) -> str:
+    s = str(val or fallback).strip().lstrip("#")
+    if len(s) == 6 and all(c in "0123456789abcdefABCDEF" for c in s):
+        return "#" + s.upper()
+    return "#" + fallback.lstrip("#").upper()
+
+
+def build_design_token_env(
+    card_meta: dict[str, Any] | None = None,
+    theme: dict[str, Any] | None = None,
+) -> dict[str, str]:
+    """Build read-only LUMINADESK_* design token env vars for Track B command widgets (DESIGN.md §5)."""
+    cm = card_meta if isinstance(card_meta, dict) else {}
+    th = theme if isinstance(theme, dict) else {}
+    scale = float(cm.get("scale") or 1.0)
+    w_px = int(cm.get("w") or round(360 * scale))
+    h_px = int(cm.get("h") or round(180 * scale))
+    corner_px = int(cm.get("corner_radius_px") or round(22 * scale))
+    safe_pad = max(14, int(round(18 * scale)))
+    mode = "light" if str(th.get("mode", "dark")).lower() == "light" else "dark"
+    return {
+        "LUMINADESK_CARD_W": str(max(48, w_px)),
+        "LUMINADESK_CARD_H": str(max(48, h_px)),
+        "LUMINADESK_SCALE": f"{scale:.3f}".rstrip("0").rstrip("."),
+        "LUMINADESK_CORNER_RADIUS": str(max(8, corner_px)),
+        "LUMINADESK_SAFE_PAD": str(safe_pad),
+        "LUMINADESK_THEME_MODE": mode,
+        "LUMINADESK_COLOR_TEXT": _norm_hex(th.get("text"), "FFFFFF" if mode == "dark" else "1A202C"),
+        "LUMINADESK_COLOR_MUTED": _norm_hex(th.get("muted"), "CFD7DD" if mode == "dark" else "4A5568"),
+        "LUMINADESK_COLOR_ACCENT": _norm_hex(th.get("accent"), "FF83AB"),
+        "LUMINADESK_COLOR_WARNING": _norm_hex(th.get("warning"), "FFCF70"),
+        "LUMINADESK_COLOR_CRITICAL": _norm_hex(th.get("critical"), "FF667D"),
+    }
+
+
 def make_error_output(title: str, message: str, *, updated_at: float | None = None) -> dict[str, Any]:
-    """Return a valid declarative error card so failed widgets degrade gracefully."""
+    """Return a valid, calm, non-blaming fallback card when a widget cannot refresh."""
     return {
         "schema_version": SCHEMA_VERSION,
         "render_mode": "declarative",
@@ -182,13 +219,13 @@ def make_error_output(title: str, message: str, *, updated_at: float | None = No
         "status": "error",
         "header": {
             "title": str(title or "WIDGET").upper()[:32],
-            "badge": {"text": "ERROR", "tone": "critical"},
+            "badge": {"text": "WAITING", "tone": "muted"},
         },
         "blocks": [
             {
                 "type": "text_block",
-                "title": "Unavailable",
-                "body": str(message or "Widget update failed.")[:240],
+                "title": "Quietly paused",
+                "body": str(message or "Waiting for fresh data; will retry shortly.")[:240],
                 "tone": "muted",
             }
         ],
@@ -196,7 +233,7 @@ def make_error_output(title: str, message: str, *, updated_at: float | None = No
 
 
 # ---------------------------------------------------------------------------
-# Built-in Widget Adapters (Spec §7)
+# Built-in Widget Adapters (Spec §7 + docs/DESIGN.md Safety Rails)
 # ---------------------------------------------------------------------------
 
 def render_builtin_clock(
@@ -212,22 +249,20 @@ def render_builtin_clock(
     ampm = now_dt.strftime("%p") if use_12h else ""
     date_str = now_dt.strftime("%a, %b %d")
 
-    header: dict[str, Any] = {"title": "CLOCK"}
+    # Omit redundant "CLOCK" header and year line so time speaks cleanly on Liquid Glass.
+    item: dict[str, Any] = {"label": date_str, "value": time_str, "tone": "normal"}
     if ampm:
-        header["badge"] = {"text": ampm, "tone": "muted"}
+        item["sub"] = ampm
 
     return {
         "schema_version": SCHEMA_VERSION,
         "render_mode": "declarative",
         "updated_at": round(ts, 3),
         "status": "ok",
-        "header": header,
         "blocks": [
             {
                 "type": "metric_row",
-                "items": [
-                    {"label": date_str, "value": time_str, "sub": now_dt.strftime("%Y"), "tone": "normal"}
-                ],
+                "items": [item],
             }
         ],
     }
@@ -245,7 +280,7 @@ def render_builtin_weather(
     humidity = wx.get("humidity")
     aqi = wx.get("aqi")
     pm25 = wx.get("pm25")
-    desc = str(wx.get("description") or wx.get("condition") or "Weather")
+    desc = str(wx.get("description") or wx.get("condition") or "Checking weather")
 
     temp_str = f"{_fmt_num(temp, 1)}°C" if temp is not None else "--°C"
     sub_parts = []
@@ -253,7 +288,7 @@ def render_builtin_weather(
         sub_parts.append(f"Feels {_fmt_num(feels, 0)}°")
     if humidity is not None:
         sub_parts.append(f"{_fmt_num(humidity, 0)}%")
-    sub_text = " · ".join(sub_parts) if sub_parts else desc
+    sub_text = " · ".join(sub_parts) if sub_parts else ("Checking local forecast" if temp is None else desc)
 
     rows: list[dict[str, Any]] = []
     if aqi is not None:
@@ -287,6 +322,7 @@ def render_builtin_system_telemetry(
     size: str = "large",
     os_name: str | None = None,
     now_ts: float | None = None,
+    cpu_history: list[float] | None = None,
 ) -> dict[str, Any]:
     ts = time.time() if now_ts is None else float(now_ts)
     target_os = detect_os_name(os_name) if os_name else detect_os_name()
@@ -370,13 +406,33 @@ def render_builtin_system_telemetry(
                 })
         blocks.append({"type": "key_value_list", "rows": rows[:6]})
 
-    badge_text = "CRITICAL" if worst_tone == "critical" else ("HIGH" if worst_tone == "warning" else "NORMAL")
+    # Large (2x2) cards include a quiet 60s CPU trend ribbon to balance vertical whitespace.
+    if size in ("large", "extraLarge"):
+        hist = [float(v) for v in (cpu_history or []) if isinstance(v, (int, float))]
+        if len(hist) < 2 and isinstance(cpu, (int, float)):
+            c_val = max(0.0, min(100.0, float(cpu)))
+            hist = [c_val, c_val]
+        if hist:
+            blocks.append({
+                "type": "sparkline",
+                "label": "CPU Trend",
+                "values": hist[-48:],
+                "tone": cpu_tone if cpu_tone != "normal" else "accent",
+            })
+
+    # Quiet Signal Discipline: omit badge when nominal; raise only on HIGH / CRITICAL.
+    header: dict[str, Any] = {"title": "SYSTEM"}
+    if worst_tone == "critical":
+        header["badge"] = {"text": "CRITICAL", "tone": "critical"}
+    elif worst_tone == "warning":
+        header["badge"] = {"text": "HIGH", "tone": "warning"}
+
     return {
         "schema_version": SCHEMA_VERSION,
         "render_mode": "declarative",
         "updated_at": round(ts, 3),
         "status": "ok" if st else "loading",
-        "header": {"title": "SYSTEM", "badge": {"text": badge_text, "tone": worst_tone if worst_tone != "normal" else "accent"}},
+        "header": header,
         "blocks": blocks,
     }
 
@@ -392,21 +448,23 @@ def render_builtin_network(
     up = bool(net.get("up", False))
     rx = _fmt_speed(net.get("rx"))
     tx = _fmt_speed(net.get("tx"))
+
+    header: dict[str, Any] = {"title": iface[:20].upper()}
+    if not up and net:
+        header["badge"] = {"text": "OFFLINE", "tone": "muted"}
+
     return {
         "schema_version": SCHEMA_VERSION,
         "render_mode": "declarative",
         "updated_at": round(ts, 3),
         "status": "ok" if net else "loading",
-        "header": {
-            "title": iface[:20].upper(),
-            "badge": {"text": "ONLINE" if up else "OFFLINE", "tone": "accent" if up else "muted"},
-        },
+        "header": header,
         "blocks": [
             {
-                "type": "key_value_list",
-                "rows": [
-                    {"key": "DOWN", "value": rx, "tone": "normal"},
-                    {"key": "UP", "value": tx, "tone": "muted"},
+                "type": "metric_row",
+                "items": [
+                    {"label": "DOWN", "value": rx, "tone": "normal"},
+                    {"label": "UP", "value": tx, "tone": "muted"},
                 ],
             }
         ],
@@ -423,21 +481,24 @@ def render_builtin_now_playing(
     title = str(m.get("title") or "").strip()
     artist = str(m.get("artist") or "").strip()
     playing = bool(m.get("playing", False))
-    status_badge = "PLAYING" if playing else ("PAUSED" if title else "IDLE")
+
+    header: dict[str, Any] = {"title": "NOW PLAYING"}
+    if playing:
+        header["badge"] = {"text": "PLAYING", "tone": "accent"}
+    elif title:
+        header["badge"] = {"text": "PAUSED", "tone": "muted"}
+
     return {
         "schema_version": SCHEMA_VERSION,
         "render_mode": "declarative",
         "updated_at": round(ts, 3),
         "status": "ok",
-        "header": {
-            "title": "NOW PLAYING",
-            "badge": {"text": status_badge, "tone": "accent" if playing else "muted"},
-        },
+        "header": header,
         "blocks": [
             {
                 "type": "text_block",
-                "title": title or "Nothing Playing",
-                "body": artist or "Start playback in any media app",
+                "title": title or "Quiet right now",
+                "body": artist or "Music appears here when playing",
                 "tone": "normal" if title else "muted",
             }
         ],
@@ -454,16 +515,19 @@ def render_builtin_photo_info(
 
     Strictly honors docs/hdr-sdr-spec.md §5: HDR badge appears ONLY when
     photo_focus['is_hdr_badge_visible'] is explicitly True.
+    Context-aware buttons avoid false affordances when no audible video is playing.
     """
     ts = time.time() if now_ts is None else float(now_ts)
     pf = photo_focus or {}
-    date_text = str(pf.get("date") or "No Photo")
+    date_text = str(pf.get("date") or "Waiting for photos")
     rel_age = str(pf.get("relative_age") or "")
     location = str(pf.get("location") or "")
     camera = str(pf.get("camera") or "")
     is_hdr_visible = bool(pf.get("is_hdr_badge_visible") is True)
     is_video = bool(pf.get("is_video", False))
+    has_audible = bool(pf.get("has_audible_media", False))
     is_muted = bool(pf.get("is_muted", True))
+    is_paused = bool(pf.get("is_paused", False))
     video_state = str(pf.get("video_state") or "")
     media_quality = str(pf.get("media_quality") or "").lower()
     dl_progress = pf.get("download_progress")
@@ -484,22 +548,19 @@ def render_builtin_photo_info(
     if camera and size == "large":
         rows.append({"key": "CAMERA", "value": camera, "tone": "muted"})
 
+    buttons: list[dict[str, Any]] = [
+        {"id": "next", "label": "Next Photo", "action": {"type": "core.photo_next"}},
+    ]
     if is_video and video_state == "stream_ended":
-        audio_label = "Replay Video"
-    elif is_video:
-        audio_label = "Unmute" if is_muted else "Mute"
+        buttons.append({"id": "audio", "label": "Replay Video", "action": {"type": "core.photo_toggle_audio"}})
+    elif is_video or has_audible:
+        buttons.append({"id": "audio", "label": "Unmute" if is_muted else "Mute", "action": {"type": "core.photo_toggle_audio"}})
     else:
-        audio_label = "Sound Off"
+        buttons.append({"id": "pause", "label": "Resume" if is_paused else "Pause", "action": {"type": "core.photo_toggle_pause"}})
 
     blocks: list[dict[str, Any]] = [
         {"type": "key_value_list", "rows": rows[:6]},
-        {
-            "type": "action_row",
-            "buttons": [
-                {"id": "next", "label": "Next Photo", "action": {"type": "core.photo_next"}},
-                {"id": "audio", "label": audio_label, "action": {"type": "core.photo_toggle_audio"}},
-            ],
-        },
+        {"type": "action_row", "buttons": buttons},
     ]
 
     return {
@@ -656,6 +717,7 @@ def execute_command_source(
     widget_dir: Path,
     cache_dir: Path | None = None,
     secrets: dict[str, str] | None = None,
+    design_tokens: dict[str, str] | None = None,
     now_ts: float | None = None,
 ) -> dict[str, Any]:
     """Execute a 'command' widget source safely (shell=False, locked cwd, hard timeout)."""
@@ -674,6 +736,11 @@ def execute_command_source(
         return make_error_output(title, "Invalid command argv.", updated_at=ts)
 
     env = os.environ.copy()
+    env.update(build_design_token_env())
+    if isinstance(design_tokens, dict):
+        for k, v in design_tokens.items():
+            if str(k).startswith("LUMINADESK_"):
+                env[str(k)] = str(v)
     env["LUMINADESK_WIDGET_DIR"] = str(Path(widget_dir).resolve())
     if cache_dir is not None:
         env["LUMINADESK_CACHE_DIR"] = str(Path(cache_dir).resolve())
@@ -759,6 +826,7 @@ def run_widget_once(
     instance_config: dict[str, Any] | None = None,
     os_name: str | None = None,
     http_fetcher: Callable[[str, dict[str, str], float], bytes] | None = None,
+    design_tokens: dict[str, str] | None = None,
     now_ts: float | None = None,
 ) -> dict[str, Any]:
     """Execute one widget update synchronously and always return a schema-valid output."""
@@ -773,7 +841,13 @@ def run_widget_once(
         if stream == "weather":
             return render_builtin_weather(ctx.get("state"), now_ts=now_ts)
         if stream == "telemetry":
-            return render_builtin_system_telemetry(ctx.get("state"), size=size, os_name=os_name, now_ts=now_ts)
+            return render_builtin_system_telemetry(
+                ctx.get("state"),
+                size=size,
+                os_name=os_name,
+                now_ts=now_ts,
+                cpu_history=ctx.get("cpu_history"),
+            )
         if stream == "network":
             return render_builtin_network(ctx.get("state"), now_ts=now_ts)
         if stream == "now_playing":
@@ -790,7 +864,14 @@ def run_widget_once(
     if src_type == "command":
         if widget_dir is None:
             return make_error_output(str(manifest.get("id", "CMD")), "Command widget requires widget_dir.", updated_at=now_ts)
-        return execute_command_source(manifest, widget_dir=widget_dir, cache_dir=cache_dir, secrets=secrets, now_ts=now_ts)
+        return execute_command_source(
+            manifest,
+            widget_dir=widget_dir,
+            cache_dir=cache_dir,
+            secrets=secrets,
+            design_tokens=design_tokens,
+            now_ts=now_ts,
+        )
 
     return make_error_output(str(manifest.get("id", "WIDGET")), f"Unsupported source type '{src_type}'.", updated_at=now_ts)
 
@@ -819,6 +900,8 @@ class WidgetScheduler:
         self._secrets = load_secrets(self.workspace_dir)
         self._instances: dict[str, dict[str, Any]] = {}
         self._outputs: dict[str, dict[str, Any]] = {}
+        self._last_good: dict[str, dict[str, Any]] = {}
+        self._cpu_history: deque[float] = deque(maxlen=48)
         self._next_due: dict[str, float] = {}
         self._failures: dict[str, int] = {}
         self._inflight: dict[str, Future] = {}
@@ -845,6 +928,22 @@ class WidgetScheduler:
         """Dispatch due widget jobs without blocking; returns list of newly scheduled instance_ids."""
         now_t = time.monotonic() if now is None else float(now)
         scheduled: list[str] = []
+        ctx_copy = dict(context or {})
+        st_in = ctx_copy.get("state")
+        if isinstance(st_in, dict) and isinstance(st_in.get("cpu"), (int, float)):
+            cpu_val = max(0.0, min(100.0, float(st_in["cpu"])))
+            with self._lock:
+                self._cpu_history.append(cpu_val)
+                if "cpu_history" not in ctx_copy:
+                    ctx_copy["cpu_history"] = list(self._cpu_history)
+        elif "cpu_history" not in ctx_copy:
+            with self._lock:
+                if self._cpu_history:
+                    ctx_copy["cpu_history"] = list(self._cpu_history)
+
+        card_tokens_map = ctx_copy.get("card_tokens") if isinstance(ctx_copy.get("card_tokens"), dict) else {}
+        theme_ctx = ctx_copy.get("theme") if isinstance(ctx_copy.get("theme"), dict) else None
+
         with self._lock:
             # Harvest completed futures first
             done_ids = [iid for iid, fut in self._inflight.items() if fut.done()]
@@ -857,13 +956,27 @@ class WidgetScheduler:
                     out = fut.result()
                 except Exception as exc:
                     out = make_error_output(iid, redact_secrets(str(exc), self._secrets))
-                self._outputs[iid] = out
                 if out.get("status") == "error":
                     self._failures[iid] = self._failures.get(iid, 0) + 1
                     delay = min(self._max_backoff, max(base_refresh, 5.0) * (2 ** (self._failures[iid] - 1)))
+                    # Caring Degradation (DESIGN.md §4): keep last known good output as 'stale'
+                    # on transient refresh errors instead of wiping the card into an error box.
+                    prev_good = self._last_good.get(iid)
+                    if prev_good is not None:
+                        stale_out = copy.deepcopy(prev_good)
+                        stale_out["status"] = "stale"
+                        hdr = stale_out.get("header")
+                        if isinstance(hdr, dict) and not hdr.get("badge"):
+                            hdr["badge"] = {"text": "STALE", "tone": "muted"}
+                        self._outputs[iid] = stale_out
+                    else:
+                        self._outputs[iid] = out
                 else:
                     self._failures[iid] = 0
                     delay = max(1.0, base_refresh)
+                    self._outputs[iid] = out
+                    if out.get("status") == "ok":
+                        self._last_good[iid] = copy.deepcopy(out)
                 self._next_due[iid] = now_t + delay
 
             # Schedule any due instances not currently running
@@ -883,17 +996,22 @@ class WidgetScheduler:
                     self._next_due[iid] = now_t + min(self._max_backoff, 10.0 * (2 ** (self._failures[iid] - 1)))
                     continue
 
+                inst_tokens = card_tokens_map.get(iid)
+                if not isinstance(inst_tokens, dict):
+                    inst_tokens = build_design_token_env(inst.get("card_meta"), theme_ctx)
+
                 fut = self._pool.submit(
                     run_widget_once,
                     reg["manifest"],
                     widget_dir=reg["widget_dir"],
                     cache_dir=self.cache_dir,
                     secrets=dict(self._secrets),
-                    context=context,
+                    context=ctx_copy,
                     size=str(inst.get("size", "medium")),
                     instance_config=inst.get("config"),
                     os_name=self.os_name,
                     http_fetcher=self._http_fetcher,
+                    design_tokens=inst_tokens,
                 )
                 self._inflight[iid] = fut
                 scheduled.append(iid)

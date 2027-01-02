@@ -855,6 +855,22 @@ class RenderTarget:
         com_release(self.tex)
 
 
+def is_reduced_motion_enabled() -> bool:
+    """Query Windows SPI_GETCLIENTAREAANIMATION (0x1042); True when user prefers reduced motion."""
+    try:
+        anim_on = wintypes.BOOL(1)
+        if u32.SystemParametersInfoW(0x1042, 0, ctypes.byref(anim_on), 0):
+            return not bool(anim_on.value)
+    except Exception:
+        pass
+    return False
+
+
+def _is_v2_widget_interactive(card: dict) -> bool:
+    """Honest Affordance Guard (DESIGN.md §2.4): only clickable cards lift on hover."""
+    return bool(card.get("on_click") or card.get("action_rects"))
+
+
 class D3D11LiquidRenderer:
     def __init__(
         self,
@@ -884,6 +900,10 @@ class D3D11LiquidRenderer:
         self.v2_widgets: dict[str, dict] = {}
         self.hovered_v2_widget_id: str | None = None
         self.hovered_v2_action_id: str | None = None
+        self.pressed_v2_widget_id: str | None = None
+        self.pressed_v2_action_id: str | None = None
+        self._v2_layout_initialized: bool = False
+        self.reduced_motion: bool = is_reduced_motion_enabled()
 
         # 1. DXGI Factory6 + Monitor HDR Calibration
         self.dxgi.CreateDXGIFactory2.argtypes = [ctypes.c_uint, ctypes.POINTER(GUID), ctypes.POINTER(ctypes.c_void_p)]
@@ -1285,7 +1305,16 @@ class D3D11LiquidRenderer:
                 return True
         if self.v2_widgets:
             for w in self.v2_widgets.values():
-                if w["hover_spring"].is_active() or w["press_spring"].is_active():
+                if (
+                    w["hover_spring"].is_active()
+                    or w["press_spring"].is_active()
+                    or w["x_spring"].is_active()
+                    or w["y_spring"].is_active()
+                    or w["w_spring"].is_active()
+                    or w["h_spring"].is_active()
+                    or w["alpha_spring"].is_active()
+                    or w["scale_spring"].is_active()
+                ):
                     return True
         if abs(self.cursor_x - self.cursor_tx) > 0.6 or abs(self.cursor_y - self.cursor_ty) > 0.6:
             return True
@@ -1310,6 +1339,12 @@ class D3D11LiquidRenderer:
             for w in self.v2_widgets.values():
                 w["hover_spring"].step(dt)
                 w["press_spring"].step(dt)
+                w["x_spring"].step(dt)
+                w["y_spring"].step(dt)
+                w["w_spring"].step(dt)
+                w["h_spring"].step(dt)
+                w["alpha_spring"].step(dt)
+                w["scale_spring"].step(dt)
         alpha = 1.0 - math.exp(-18.0 * dt)
         self.cursor_x += (self.cursor_tx - self.cursor_x) * alpha
         self.cursor_y += (self.cursor_ty - self.cursor_y) * alpha
@@ -1350,6 +1385,7 @@ class D3D11LiquidRenderer:
                 self.set_v2_widget_layout(
                     v2g.get("widgets") or [],
                     int(v2g.get("corner_radius_px") or round(22 * self.scale)),
+                    animate=animate,
                 )
 
         if self.cur_frame is not None and animate:
@@ -1381,8 +1417,10 @@ class D3D11LiquidRenderer:
             self.prev_frame = None
             self.has_prev_bg = False
 
-    def set_v2_widget_layout(self, widgets_cfg: list[dict], corner_radius_px: int) -> None:
-        """Synchronize dynamic N-card v2 Liquid Glass widget geometry without leaking textures."""
+    def set_v2_widget_layout(self, widgets_cfg: list[dict], corner_radius_px: int, *, animate: bool = True) -> None:
+        """Synchronize dynamic N-card v2 Liquid Glass geometry with critically damped spring reflow."""
+        self.reduced_motion = is_reduced_motion_enabled()
+        animate_changes = bool(animate) and self._v2_layout_initialized and (not self.reduced_motion)
         wanted: dict[str, dict] = {}
         rad = max(12, int(corner_radius_px))
         for item in widgets_cfg:
@@ -1393,16 +1431,34 @@ class D3D11LiquidRenderer:
             if not iid or not isinstance(rp, dict):
                 continue
             rect = (int(rp["x"]), int(rp["y"]), max(48, int(rp["w"])), max(48, int(rp["h"])))
+            rx, ry, rw, rh = rect
             prev = self.v2_widgets.get(iid)
-            if prev is not None and prev["rect_phys"] == rect:
+            if prev is not None:
                 prev["widget_id"] = str(item.get("widget_id") or prev["widget_id"])
                 prev["corner_radius_px"] = rad
                 prev["size"] = str(item.get("size") or prev.get("size", "medium"))
+                if prev["rect_phys"] != rect:
+                    prev["rect_phys"] = rect
+                    # Keep existing texture visible during glide (zero flicker) until newly sized RGBA uploads
+                    if animate_changes:
+                        prev["x_spring"].set_target(float(rx))
+                        prev["y_spring"].set_target(float(ry))
+                        prev["w_spring"].set_target(float(rw))
+                        prev["h_spring"].set_target(float(rh))
+                    else:
+                        prev["x_spring"].snap(float(rx))
+                        prev["y_spring"].snap(float(ry))
+                        prev["w_spring"].snap(float(rw))
+                        prev["h_spring"].snap(float(rh))
                 wanted[iid] = prev
             else:
-                if prev is not None:
-                    com_release(prev.get("srv"))
-                    com_release(prev.get("tex"))
+                # Apple critically damped default (damping_ratio = 1.0, response ≈ 0.38s -> k=260, c=32.2)
+                init_alpha = 0.0 if animate_changes else 1.0
+                init_scale = 0.96 if animate_changes else 1.0
+                a_sp = Spring(init_alpha, 220.0, 29.6)
+                a_sp.set_target(1.0)
+                s_sp = Spring(init_scale, 260.0, 32.2)
+                s_sp.set_target(1.0)
                 wanted[iid] = {
                     "instance_id": iid,
                     "widget_id": str(item.get("widget_id") or ""),
@@ -1415,8 +1471,14 @@ class D3D11LiquidRenderer:
                     "action_rects": [],
                     "on_click": None,
                     "tone": "normal",
-                    "hover_spring": Spring(0.0, 340.0, 28.0),
-                    "press_spring": Spring(0.0, 480.0, 30.0),
+                    "hover_spring": Spring(0.0, 340.0, 36.8),
+                    "press_spring": Spring(0.0, 460.0, 42.8),
+                    "x_spring": Spring(float(rx), 260.0, 32.2),
+                    "y_spring": Spring(float(ry), 260.0, 32.2),
+                    "w_spring": Spring(float(rw), 260.0, 32.2),
+                    "h_spring": Spring(float(rh), 260.0, 32.2),
+                    "alpha_spring": a_sp,
+                    "scale_spring": s_sp,
                     "sig": "",
                 }
         for old_id, old_w in list(self.v2_widgets.items()):
@@ -1424,6 +1486,8 @@ class D3D11LiquidRenderer:
                 com_release(old_w.get("srv"))
                 com_release(old_w.get("tex"))
         self.v2_widgets = wanted
+        if wanted:
+            self._v2_layout_initialized = True
 
     def upload_v2_widget_rgba(
         self,
@@ -1466,11 +1530,17 @@ class D3D11LiquidRenderer:
         self.hovered_v2_widget_id = widget_id
         self.hovered_v2_action_id = action_id
         for iid, w in self.v2_widgets.items():
-            w["hover_spring"].set_target(1.0 if iid == widget_id else 0.0)
+            # Honest Affordance Guard: only genuinely interactive cards respond to hover
+            allow_lift = (iid == widget_id) and _is_v2_widget_interactive(w) and (not self.reduced_motion)
+            w["hover_spring"].set_target(1.0 if allow_lift else 0.0)
+
+    def set_v2_pressed(self, widget_id: str | None, action_id: str | None = None) -> None:
+        self.pressed_v2_widget_id = widget_id
+        self.pressed_v2_action_id = action_id
 
     def trigger_v2_press(self, widget_id: str) -> None:
         w = self.v2_widgets.get(widget_id)
-        if w is not None:
+        if w is not None and _is_v2_widget_interactive(w) and not self.reduced_motion:
             w["press_spring"].snap(1.0)
             w["press_spring"].set_target(0.0)
 
@@ -1514,26 +1584,32 @@ class D3D11LiquidRenderer:
         )
         com_call(self.ctx, 8, None, [ctypes.c_uint, ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p)], 0, 4, glass_srvs)
 
-        scaled_rects: list[tuple[dict, float, float, float, float]] = []
+        scaled_rects: list[tuple[dict, float, float, float, float, float]] = []
         for w in self.v2_widgets.values():
             tone = w.get("tone", "normal")
             if tone == "critical":
                 tint_hex, tint_s = crit_hex, 0.34
             elif tone == "warning":
-                tint_hex, tint_s = warn_hex, 0.26
+                tint_hex, tint_s = warn_hex, 0.24
             elif tone == "accent":
-                tint_hex, tint_s = accent_hex, 0.14
+                tint_hex, tint_s = accent_hex, 0.12
             else:
-                tint_hex, tint_s = text_hex, 0.06
+                tint_hex, tint_s = text_hex, 0.05
             tr, tg, tb = _hex_rgb_f(tint_hex)
-            hov_t = w["hover_spring"].value
-            prs_t = w["press_spring"].value
-            sc = 1.0 + 0.006 * hov_t - 0.016 * prs_t
-            rx, ry, rw, rh = w["rect_phys"]
+            interactive = _is_v2_widget_interactive(w)
+            hov_t = w["hover_spring"].value if interactive else 0.0
+            prs_t = w["press_spring"].value if interactive else 0.0
+            ent_sc = max(0.90, min(1.02, w["scale_spring"].value))
+            opac = max(0.0, min(1.0, w["alpha_spring"].value))
+            sc = ent_sc * (1.0 + 0.005 * hov_t - 0.014 * prs_t)
+            rx = w["x_spring"].value
+            ry = w["y_spring"].value
+            rw = max(48.0, w["w_spring"].value)
+            rh = max(48.0, w["h_spring"].value)
             cx, cy = rx + rw * 0.5, ry + rh * 0.5
             pw, ph = rw * sc, rh * sc
             px, py = cx - pw * 0.5, cy - ph * 0.5
-            scaled_rects.append((w, px, py, pw, ph))
+            scaled_rects.append((w, px, py, pw, ph, opac))
 
             cb_bytes = struct.pack(
                 "<24f",
@@ -1542,7 +1618,7 @@ class D3D11LiquidRenderer:
                 float(w["corner_radius_px"]) * sc, self.scale, 1.0 if dark_mode else 0.0, 1.0 if self.has_prev_bg else 0.0,
                 tr, tg, tb, float(tint_s),
                 float(self.cursor_x), float(self.cursor_y), float(hov_t), float(prs_t),
-                1.0, 13.0, 11.0, float(g_style),
+                float(opac), 13.0, 11.0, float(g_style),
             )
             self._update_buf(self.cb_glass, cb_bytes)
             com_call(self.ctx, 13, None, [ctypes.c_uint, ctypes.c_uint], 4, 0)
@@ -1553,13 +1629,13 @@ class D3D11LiquidRenderer:
         cb_h = (ctypes.c_void_p * 1)(self.cb_hud.value)
         com_call(self.ctx, 7, None, [ctypes.c_uint, ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p)], 0, 1, cb_h)
         com_call(self.ctx, 16, None, [ctypes.c_uint, ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p)], 0, 1, cb_h)
-        for w, px, py, pw, ph in scaled_rects:
+        for w, px, py, pw, ph, opac in scaled_rects:
             if w.get("srv") is None:
                 continue
             hud_data = struct.pack(
                 "<8f",
                 float(px), float(py), float(pw), float(ph),
-                float(self.width), float(self.height), self.sdr_white_scale if self.hdr_active else 0.0, 1.0,
+                float(self.width), float(self.height), self.sdr_white_scale if self.hdr_active else 0.0, float(opac),
             )
             self._update_buf(self.cb_hud, hud_data)
             srv_h = (ctypes.c_void_p * 1)(w["srv"].value)
@@ -2227,6 +2303,7 @@ def build_photo_focus_event(
     display_hdr: bool,
     video_muted: bool,
     has_audible_media: bool,
+    is_paused: bool = False,
 ) -> dict:
     """Build canonical v2 photo_focus event stream per spec §4.3 & docs/hdr-sdr-spec.md §5."""
     items = (photo_frame or {}).get("items") or []
@@ -2249,14 +2326,14 @@ def build_photo_focus_event(
         "kind": "video" if is_vid else "photo",
         "is_hdr_badge_visible": is_hdr_badge_visible,
         "is_video": is_vid,
+        "has_audible_media": bool(has_audible_media),
         "is_muted": bool(video_muted),
+        "is_paused": bool(is_paused),
         "video_state": "playing" if (is_vid and has_audible_media) else ("silent" if is_vid else ""),
     }
 
 
 def _extract_output_tone(output: dict) -> str:
-    if output.get("status") == "error":
-        return "critical"
     hdr = output.get("header")
     if isinstance(hdr, dict) and isinstance(hdr.get("badge"), dict):
         t = str(hdr["badge"].get("tone") or "normal")
@@ -2616,6 +2693,23 @@ def run_app(
     def _build_v2_context() -> dict:
         pf_bundle, pf_idx, pf_hdr = _focused_photo_source()
         has_audible = (_active_audible_video()[0] is not None)
+        card_tokens: dict[str, dict[str, str]] = {}
+        for s_obj in surfaces.values():
+            if not s_obj.renderer.v2_widgets:
+                continue
+            own_b = s_obj.renderer.cur_frame["bundle"] if s_obj.renderer.cur_frame else None
+            s_theme = {**(settings.get("theme") or {}), **((own_b.get("theme") if own_b else None) or {})}
+            for iid_k, wc in s_obj.renderer.v2_widgets.items():
+                _, _, rw, rh = wc["rect_phys"]
+                card_tokens[iid_k] = wr.build_design_token_env(
+                    {
+                        "w": rw,
+                        "h": rh,
+                        "scale": s_obj.renderer.scale,
+                        "corner_radius_px": wc["corner_radius_px"],
+                    },
+                    s_theme,
+                )
         return {
             "state": state,
             "music": last_music,
@@ -2624,8 +2718,10 @@ def run_app(
                 display_hdr=pf_hdr,
                 video_muted=video_muted,
                 has_audible_media=has_audible,
+                is_paused=user_paused,
             ),
             "library_health": col.read_json(health_path) or {},
+            "card_tokens": card_tokens,
         }
 
     def _refresh_v2_widgets(sync_upload: bool = False) -> None:
@@ -2655,8 +2751,9 @@ def run_app(
                 man = rentry.get("manifest") if isinstance(rentry.get("manifest"), dict) else {}
                 on_click = (man.get("actions") or {}).get("on_click") if isinstance(man.get("actions"), dict) else None
                 hov_act = surf.renderer.hovered_v2_action_id if surf.renderer.hovered_v2_widget_id == iid else None
+                prs_act = surf.renderer.pressed_v2_action_id if surf.renderer.pressed_v2_widget_id == iid else None
                 sig_payload = json.dumps(
-                    [out, theme, wcard["rect_phys"], hov_act],
+                    [out, theme, wcard["rect_phys"], hov_act, prs_act],
                     sort_keys=True, ensure_ascii=False,
                 )
                 key = (name, iid)
@@ -2675,7 +2772,7 @@ def run_app(
                     "widget_dir": rentry.get("widget_dir"),
                     "on_click": on_click,
                     "hovered_action_id": hov_act,
-                    "pressed_action_id": None,
+                    "pressed_action_id": prs_act,
                     "sig": sig_payload,
                 }
                 if sync_upload:
@@ -3071,13 +3168,21 @@ def run_app(
                             if just_pressed:
                                 down_pos = (pt.x, pt.y)
                                 if hov_v2_wid is not None and hov_v2_action_obj is not None:
+                                    s.renderer.set_v2_pressed(hov_v2_wid, hov_v2_act)
                                     s.renderer.trigger_v2_press(hov_v2_wid)
+                                    _refresh_v2_widgets()
                                     s.needs_present = True
                                 elif hov_glass == "btn_next":
                                     s.renderer.trigger_press("btn_next")
                                     s.needs_present = True
                                 elif hov_glass == "btn_audio" and _active_audible_video()[0] is not None:
                                     s.renderer.trigger_press("btn_audio")
+                                    s.needs_present = True
+
+                            if just_released:
+                                if s.renderer.pressed_v2_widget_id is not None:
+                                    s.renderer.set_v2_pressed(None, None)
+                                    _refresh_v2_widgets()
                                     s.needs_present = True
 
                             if just_released and (now_t - last_click_ts) >= 0.18:
@@ -3099,6 +3204,7 @@ def run_app(
                                         def _act_pause():
                                             nonlocal user_paused
                                             user_paused = not user_paused
+                                            _refresh_all_huds()
 
                                         def _act_refresh(iid: str):
                                             if v2_scheduler is not None:
@@ -3140,9 +3246,12 @@ def run_app(
                                 s.renderer.hovered_card_idx != -1
                                 or s.renderer.hovered_glass_key is not None
                                 or s.renderer.hovered_v2_widget_id is not None
+                                or s.renderer.pressed_v2_widget_id is not None
                             ):
                                 s.renderer.set_hovered(-1, None)
                                 s.renderer.set_v2_hovered(None, None)
+                                s.renderer.set_v2_pressed(None, None)
+                                _refresh_v2_widgets()
                                 s.needs_present = True
 
             # Independent per-monitor cover pause (350ms) & Z-order guard (2s)
