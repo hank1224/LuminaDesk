@@ -728,20 +728,28 @@ float4 PSGlass(VSOut inp) : SV_Target {
         // Vibrancy boost (prevents muddy gray blur)
         glass_bg = max(boost_saturation(glass_bg, 1.22), 0.0);
 
-        // 3. Balanced .regular Legibility Tint (WCAG AA Adaptive Contrast Guard)
-        float bg_lum = dot(glass_bg, float3(0.2126, 0.7152, 0.0722));
+        // 3. Balanced .regular Legibility Tint (Strict Per-Card WCAG AA >= 4.5:1 Guard)
+        // Works with zero left-side scrim (scrim_max_alpha = 0.0) anywhere on the Desktop Grid!
+        float3 glass_bg_lin = hdr_mode ? max(glass_bg, 0.0) : srgb_to_linear(saturate(glass_bg));
+        float bg_lin_lum = dot(glass_bg_lin, float3(0.2126, 0.7152, 0.0722));
         float3 base_tint = dark_mode
             ? (hdr_mode ? srgb_to_linear(float3(0.06, 0.08, 0.11)) : float3(0.06, 0.08, 0.11))
             : (hdr_mode ? srgb_to_linear(float3(0.95, 0.97, 0.99)) : float3(0.95, 0.97, 0.99));
+        float base_lin_lum = dark_mode ? 0.007 : 0.92;
+        // WCAG AA >= 4.5:1: white text (L=1.0) requires L_bg <= 0.165; dark text (#10151C) requires L_bg >= 0.30
+        float wcag_floor = dark_mode
+            ? saturate((bg_lin_lum - 0.165) / max(0.001, bg_lin_lum - base_lin_lum))
+            : saturate((0.30 - bg_lin_lum) / max(0.001, base_lin_lum - bg_lin_lum));
 
         // Automatically deepen frosted tint if local luminance threatens text readability
         // g_opt.w: 0.0=regular (balanced), 1.0=clear (more translucent), 2.0=frosted (high contrast)
         float style_id = g_opt.w;
         float style_bias = (style_id > 1.5) ? 0.16 : ((style_id > 0.5) ? -0.14 : 0.0);
         float adaptive_floor = dark_mode
-            ? saturate(lerp(0.32, 0.54, saturate((bg_lum - 0.12) * 2.2)) + style_bias)
-            : saturate(lerp(0.46, 0.64, saturate((0.55 - bg_lum) * 2.2)) + style_bias);
-        float3 glass_col = lerp(glass_bg, base_tint, adaptive_floor);
+            ? saturate(lerp(0.32, 0.54, saturate((bg_lin_lum - 0.06) * 3.0)) + style_bias)
+            : saturate(lerp(0.46, 0.64, saturate((0.45 - bg_lin_lum) * 2.4)) + style_bias);
+        float final_floor = max(adaptive_floor, wcag_floor);
+        float3 glass_col = lerp(glass_bg, base_tint, final_floor);
 
         // Infuse subtle Material You accent / alert tint + hover/press luminescence
         float3 acc_c = hdr_mode ? srgb_to_linear(g_tint.rgb) : g_tint.rgb;

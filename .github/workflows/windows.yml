@@ -13,6 +13,7 @@ on:
       - "docs/specs/v2-*.md"
       - "tests/test_core.py"
       - "tests/test_v2_core.py"
+      - "tests/test_v2_win.py"
       - "tests/test_windows_install.py"
       - "tests/fixtures/v2_golden/**"
       - "requirements*.txt"
@@ -28,6 +29,7 @@ on:
       - "docs/specs/v2-*.md"
       - "tests/test_core.py"
       - "tests/test_v2_core.py"
+      - "tests/test_v2_win.py"
       - "tests/test_windows_install.py"
       - "tests/fixtures/v2_golden/**"
       - "requirements*.txt"
@@ -72,9 +74,9 @@ jobs:
         shell: powershell
         run: python -m pytest tests/test_windows_install.py -v
 
-      - name: Run v2.0 cross-platform core unit tests
+      - name: Run v2.0 cross-platform & Windows vertical-slice unit tests
         shell: powershell
-        run: python -m pytest tests/test_v2_core.py -v
+        run: python -m pytest tests/test_v2_core.py tests/test_v2_win.py -v
 
       - name: Run core Windows unit tests (CI-safe subset)
         shell: powershell

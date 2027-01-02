@@ -32,6 +32,7 @@ import subprocess
 import sys
 import threading
 import time
+import webbrowser
 
 from PIL import Image
 
@@ -39,11 +40,14 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "core"))
 
 import collector_win as col  # noqa: E402
+import grid_solver as gs  # noqa: E402
 from hud_canvas import (  # noqa: E402
     DESIGN_H,
     DESIGN_W,
+    FontBank,
     HUD_GLASS_CARDS,
     HudCanvasRenderer,
+    _format_relative_age,
 )
 import photoframe_win as pf  # noqa: E402
 from smtc_win import SmtcMonitor  # noqa: E402
@@ -54,6 +58,10 @@ from video_win import (  # noqa: E402
     D3D11ZeroCopyVideoPlayer,
     compute_video_cover_uv_bounds,
 )
+import widget_renderer as wrend  # noqa: E402
+import widget_runtime as wr  # noqa: E402
+import widget_schema as wsch  # noqa: E402
+import workspace_paths as wp  # noqa: E402
 
 LOG = logging.getLogger("luminadesk.gpu")
 SHADER_PATH = ROOT / "assets" / "shaders" / "luminadesk.hlsl"
@@ -865,12 +873,17 @@ class D3D11LiquidRenderer:
         self.hwnd = hwnd
         self.monitor = monitor
         self.layout_mode = layout_mode
-        self.has_hud = (layout_mode != "gallery_only")
+        self.v2_mode = (layout_mode == "v2_grid")
+        self.has_hud = (layout_mode == "hud_and_gallery")
         self.multi_monitor = False
         self.width = max(64, override_size[0] if override_size else int(monitor["physical_w"]))
         self.height = max(64, override_size[1] if override_size else int(monitor["physical_h"]))
         self.scale = float(monitor["scale"])
         self.hud_worker = AsyncHudWorker(fonts_dir) if self.has_hud else None
+        self.last_scrim_max_alpha: float = 0.0
+        self.v2_widgets: dict[str, dict] = {}
+        self.hovered_v2_widget_id: str | None = None
+        self.hovered_v2_action_id: str | None = None
 
         # 1. DXGI Factory6 + Monitor HDR Calibration
         self.dxgi.CreateDXGIFactory2.argtypes = [ctypes.c_uint, ctypes.POINTER(GUID), ctypes.POINTER(ctypes.c_void_p)]
@@ -1035,10 +1048,10 @@ class D3D11LiquidRenderer:
         self.has_prev_bg = False
         self._bake_gradient_and_blur(None)
 
-        # HUD texture (only allocated in hud_and_gallery mode!)
+        # HUD texture (only allocated in legacy v1 hud_and_gallery mode!)
         mon_dict = dict(physical_w=self.width, physical_h=self.height, scale=self.scale, taskbar_h=monitor.get("taskbar_h", 48))
-        hud_r, _ = pf.compute_layout_geometry(mon_dict, settings, layout_mode=layout_mode)
-        self.hud_rect = hud_r
+        hud_r, _ = pf.compute_layout_geometry(mon_dict, settings, layout_mode="gallery_only" if not self.has_hud else layout_mode)
+        self.hud_rect = hud_r if self.has_hud else (0, 0, 0, 0)
         self.hud_tex: ctypes.c_void_p | None = None
         self.hud_srv: ctypes.c_void_p | None = None
         if self.has_hud and hud_r[2] >= 64 and hud_r[3] >= 64:
@@ -1172,10 +1185,11 @@ class D3D11LiquidRenderer:
             dark = 1.0 if grad.get("dark_mode", True) else 0.0
             hr_n = float(grad.get("hud_right_norm", 0.26 if self.has_hud else 0.0))
             fe_n = float(grad.get("fade_end_norm", 0.38 if self.has_hud else 0.0))
-            sc_m = float(grad.get("scrim_max_alpha", 0.27 if self.has_hud else 0.0))
+            sc_m = 0.0 if self.v2_mode else float(grad.get("scrim_max_alpha", 0.27 if self.has_hud else 0.0))
         else:
             sig, cnt, dark = 0.36, 0.0, 1.0
             hr_n, fe_n, sc_m = (0.26, 0.38, 0.27) if self.has_hud else (0.0, 0.0, 0.0)
+        self.last_scrim_max_alpha = float(sc_m)
 
         aspect = float(self.width) / max(1.0, float(self.height))
         bake_floats = (
@@ -1201,7 +1215,7 @@ class D3D11LiquidRenderer:
         com_call(self.ctx, 16, None, [ctypes.c_uint, ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p)], 0, 1, cb_b)
         com_call(self.ctx, 13, None, [ctypes.c_uint, ctypes.c_uint], 3, 0)
 
-        if self.has_hud:
+        if self.has_hud or self.v2_mode or bool(self.v2_widgets):
             cb_bl = (ctypes.c_void_p * 1)(self.cb_blur.value)
             com_call(self.ctx, 16, None, [ctypes.c_uint, ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p)], 0, 1, cb_bl)
             for ps, src_rt, dst_rt, offset_s in (
@@ -1269,6 +1283,10 @@ class D3D11LiquidRenderer:
                 return True
             if any(sp.is_active() for sp in self.glass_press_springs.values()):
                 return True
+        if self.v2_widgets:
+            for w in self.v2_widgets.values():
+                if w["hover_spring"].is_active() or w["press_spring"].is_active():
+                    return True
         if abs(self.cursor_x - self.cursor_tx) > 0.6 or abs(self.cursor_y - self.cursor_ty) > 0.6:
             return True
         return False
@@ -1288,6 +1306,10 @@ class D3D11LiquidRenderer:
                 sp.step(dt)
             for sp in self.glass_press_springs.values():
                 sp.step(dt)
+        if self.v2_widgets:
+            for w in self.v2_widgets.values():
+                w["hover_spring"].step(dt)
+                w["press_spring"].step(dt)
         alpha = 1.0 - math.exp(-18.0 * dt)
         self.cursor_x += (self.cursor_tx - self.cursor_x) * alpha
         self.cursor_y += (self.cursor_ty - self.cursor_y) * alpha
@@ -1322,6 +1344,13 @@ class D3D11LiquidRenderer:
             if isinstance(hrp, dict) and hrp.get("w", 0) >= 64 and hrp.get("h", 0) >= 64:
                 self.hud_rect = (int(hrp["x"]), int(hrp["y"]), int(hrp["w"]), int(hrp["h"]))
                 self._ensure_hud_tex(self.hud_rect[2], self.hud_rect[3])
+        elif self.v2_mode:
+            v2g = bundle.get("v2_grid")
+            if isinstance(v2g, dict):
+                self.set_v2_widget_layout(
+                    v2g.get("widgets") or [],
+                    int(v2g.get("corner_radius_px") or round(22 * self.scale)),
+                )
 
         if self.cur_frame is not None and animate:
             self.rt_bg_prev, self.rt_bg_cur = self.rt_bg_cur, self.rt_bg_prev
@@ -1335,9 +1364,9 @@ class D3D11LiquidRenderer:
         self.prev_frame = self.cur_frame
         self.cur_frame = dict(bundle=bundle, gpu_cards=gpu_cards)
         self.transition_ms = max(300, min(4000, int(bundle.get("crossfade_ms") or 1400)))
-        self.selected_idx = 0 if self.has_hud else -1
+        self.selected_idx = 0 if (self.has_hud or self.v2_mode) else -1
         for i, sp in enumerate(self.card_select_springs):
-            sp.snap(1.0 if (i == 0 and self.has_hud) else 0.0)
+            sp.snap(1.0 if (i == 0 and (self.has_hud or self.v2_mode)) else 0.0)
         for sp in self.card_hover_springs:
             sp.snap(0.0)
 
@@ -1351,6 +1380,191 @@ class D3D11LiquidRenderer:
             self._release_frame_gpu(self.prev_frame)
             self.prev_frame = None
             self.has_prev_bg = False
+
+    def set_v2_widget_layout(self, widgets_cfg: list[dict], corner_radius_px: int) -> None:
+        """Synchronize dynamic N-card v2 Liquid Glass widget geometry without leaking textures."""
+        wanted: dict[str, dict] = {}
+        rad = max(12, int(corner_radius_px))
+        for item in widgets_cfg:
+            if not isinstance(item, dict):
+                continue
+            iid = str(item.get("instance_id") or "").strip()
+            rp = item.get("rect_phys")
+            if not iid or not isinstance(rp, dict):
+                continue
+            rect = (int(rp["x"]), int(rp["y"]), max(48, int(rp["w"])), max(48, int(rp["h"])))
+            prev = self.v2_widgets.get(iid)
+            if prev is not None and prev["rect_phys"] == rect:
+                prev["widget_id"] = str(item.get("widget_id") or prev["widget_id"])
+                prev["corner_radius_px"] = rad
+                prev["size"] = str(item.get("size") or prev.get("size", "medium"))
+                wanted[iid] = prev
+            else:
+                if prev is not None:
+                    com_release(prev.get("srv"))
+                    com_release(prev.get("tex"))
+                wanted[iid] = {
+                    "instance_id": iid,
+                    "widget_id": str(item.get("widget_id") or ""),
+                    "size": str(item.get("size") or "medium"),
+                    "rect_phys": rect,
+                    "corner_radius_px": rad,
+                    "tex": None,
+                    "srv": None,
+                    "tex_size": (0, 0),
+                    "action_rects": [],
+                    "on_click": None,
+                    "tone": "normal",
+                    "hover_spring": Spring(0.0, 340.0, 28.0),
+                    "press_spring": Spring(0.0, 480.0, 30.0),
+                    "sig": "",
+                }
+        for old_id, old_w in list(self.v2_widgets.items()):
+            if old_id not in wanted:
+                com_release(old_w.get("srv"))
+                com_release(old_w.get("tex"))
+        self.v2_widgets = wanted
+
+    def upload_v2_widget_rgba(
+        self,
+        instance_id: str,
+        w: int,
+        h: int,
+        rgba: bytes,
+        action_rects: list[dict],
+        tone: str = "normal",
+        on_click: dict | None = None,
+        sig: str = "",
+    ) -> bool:
+        card = self.v2_widgets.get(instance_id)
+        if card is None:
+            return False
+        w, h = max(48, int(w)), max(48, int(h))
+        if len(rgba) != w * h * 4:
+            return False
+        if card["tex"] is None or card["tex_size"] != (w, h):
+            com_release(card.get("srv"))
+            com_release(card.get("tex"))
+            tex, srv = self._create_rgba8_tex(w, h, rgba)
+            card["tex"] = tex
+            card["srv"] = srv
+            card["tex_size"] = (w, h)
+        else:
+            raw = ctypes.create_string_buffer(rgba, len(rgba))
+            com_call(
+                self.ctx, 48, None,
+                [ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint],
+                card["tex"], 0, None, raw, w * 4, 0,
+            )
+        card["action_rects"] = list(action_rects)
+        card["tone"] = str(tone or "normal")
+        card["on_click"] = on_click
+        card["sig"] = sig
+        return True
+
+    def set_v2_hovered(self, widget_id: str | None, action_id: str | None = None) -> None:
+        self.hovered_v2_widget_id = widget_id
+        self.hovered_v2_action_id = action_id
+        for iid, w in self.v2_widgets.items():
+            w["hover_spring"].set_target(1.0 if iid == widget_id else 0.0)
+
+    def trigger_v2_press(self, widget_id: str) -> None:
+        w = self.v2_widgets.get(widget_id)
+        if w is not None:
+            w["press_spring"].snap(1.0)
+            w["press_spring"].set_target(0.0)
+
+    def hit_test_v2_widget(self, px: float, py: float) -> tuple[str | None, str | None, dict | None]:
+        """Hit-test monitor-local physical (px, py) against all dynamic v2 widgets and action buttons."""
+        for iid, w in self.v2_widgets.items():
+            wx, wy, ww, wh = w["rect_phys"]
+            if wx <= px <= wx + ww and wy <= py <= wy + wh:
+                lx = px - wx
+                ly = py - wy
+                for ar in w.get("action_rects") or []:
+                    ax, ay, aw, ah = ar["rect"]
+                    if ax <= lx <= ax + aw and ay <= ly <= ay + ah:
+                        return iid, str(ar["id"]), ar.get("action")
+                return iid, None, w.get("on_click")
+        return None, None, None
+
+    def _draw_v2_widgets(self, blend: float, settings: dict) -> None:
+        if not self.v2_widgets:
+            return
+        b = self.cur_frame["bundle"] if self.cur_frame else None
+        theme = {**(settings.get("theme") or {}), **((b.get("theme") if b else None) or {})}
+        dark_mode = str(theme.get("mode", "dark")).lower() != "light"
+        g_style = _glass_style_id(settings)
+        accent_hex = theme.get("accent", "FF83AB")
+        warn_hex = theme.get("warning", "FFCF70")
+        crit_hex = theme.get("critical", "FF667D")
+        text_hex = theme.get("text", "FFFFFF")
+
+        # PASS 3: Dynamic Apple Liquid Glass Panels (N cards anywhere on Desktop Grid)
+        com_call(self.ctx, 11, None, [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint], self.vs_glass, None, 0)
+        com_call(self.ctx, 9, None, [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint], self.ps_glass, None, 0)
+        cb_g = (ctypes.c_void_p * 1)(self.cb_glass.value)
+        com_call(self.ctx, 7, None, [ctypes.c_uint, ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p)], 0, 1, cb_g)
+        com_call(self.ctx, 16, None, [ctypes.c_uint, ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p)], 0, 1, cb_g)
+        glass_srvs = (ctypes.c_void_p * 4)(
+            self.rt_glass_cur.srv.value,
+            self.rt_glass_prev.srv.value,
+            self.rt_bg_cur.srv.value,
+            self.rt_bg_prev.srv.value,
+        )
+        com_call(self.ctx, 8, None, [ctypes.c_uint, ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p)], 0, 4, glass_srvs)
+
+        scaled_rects: list[tuple[dict, float, float, float, float]] = []
+        for w in self.v2_widgets.values():
+            tone = w.get("tone", "normal")
+            if tone == "critical":
+                tint_hex, tint_s = crit_hex, 0.34
+            elif tone == "warning":
+                tint_hex, tint_s = warn_hex, 0.26
+            elif tone == "accent":
+                tint_hex, tint_s = accent_hex, 0.14
+            else:
+                tint_hex, tint_s = text_hex, 0.06
+            tr, tg, tb = _hex_rgb_f(tint_hex)
+            hov_t = w["hover_spring"].value
+            prs_t = w["press_spring"].value
+            sc = 1.0 + 0.006 * hov_t - 0.016 * prs_t
+            rx, ry, rw, rh = w["rect_phys"]
+            cx, cy = rx + rw * 0.5, ry + rh * 0.5
+            pw, ph = rw * sc, rh * sc
+            px, py = cx - pw * 0.5, cy - ph * 0.5
+            scaled_rects.append((w, px, py, pw, ph))
+
+            cb_bytes = struct.pack(
+                "<24f",
+                float(self.width), float(self.height), float(blend), self.sdr_white_scale if self.hdr_active else 0.0,
+                float(px), float(py), float(pw), float(ph),
+                float(w["corner_radius_px"]) * sc, self.scale, 1.0 if dark_mode else 0.0, 1.0 if self.has_prev_bg else 0.0,
+                tr, tg, tb, float(tint_s),
+                float(self.cursor_x), float(self.cursor_y), float(hov_t), float(prs_t),
+                1.0, 13.0, 11.0, float(g_style),
+            )
+            self._update_buf(self.cb_glass, cb_bytes)
+            com_call(self.ctx, 13, None, [ctypes.c_uint, ctypes.c_uint], 4, 0)
+
+        # PASS 4: Per-Card Crisp Foreground Textures (Track A Declarative / Track B custom_image)
+        com_call(self.ctx, 11, None, [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint], self.vs_hud, None, 0)
+        com_call(self.ctx, 9, None, [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint], self.ps_hud, None, 0)
+        cb_h = (ctypes.c_void_p * 1)(self.cb_hud.value)
+        com_call(self.ctx, 7, None, [ctypes.c_uint, ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p)], 0, 1, cb_h)
+        com_call(self.ctx, 16, None, [ctypes.c_uint, ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p)], 0, 1, cb_h)
+        for w, px, py, pw, ph in scaled_rects:
+            if w.get("srv") is None:
+                continue
+            hud_data = struct.pack(
+                "<8f",
+                float(px), float(py), float(pw), float(ph),
+                float(self.width), float(self.height), self.sdr_white_scale if self.hdr_active else 0.0, 1.0,
+            )
+            self._update_buf(self.cb_hud, hud_data)
+            srv_h = (ctypes.c_void_p * 1)(w["srv"].value)
+            com_call(self.ctx, 8, None, [ctypes.c_uint, ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p)], 0, 1, srv_h)
+            com_call(self.ctx, 13, None, [ctypes.c_uint, ctypes.c_uint], 4, 0)
 
     def upload_hud_bytes(self, w: int, h: int, rgba: bytes) -> None:
         if not self.has_hud:
@@ -1444,8 +1658,10 @@ class D3D11LiquidRenderer:
         if self.cur_frame:
             self._draw_cards(self.cur_frame, elapsed_ms, settings, is_current=True)
 
-        # PASS 3 & 4: Liquid Glass HUD Cards + Foreground Typography (ONLY in hud_and_gallery mode!)
-        if self.has_hud and self.hud_srv is not None:
+        # PASS 3 & 4: Liquid Glass Cards + Foreground Typography
+        if self.v2_widgets:
+            self._draw_v2_widgets(bg_blend, settings)
+        elif self.has_hud and self.hud_srv is not None:
             self._draw_liquid_glass_panels(bg_blend, settings, state, video_muted)
             hx, hy, hw, hh = self.hud_rect
             hud_data = struct.pack(
@@ -1702,6 +1918,10 @@ class D3D11LiquidRenderer:
     def close(self) -> None:
         if self.hud_worker:
             self.hud_worker.stop()
+        for w in self.v2_widgets.values():
+            com_release(w.get("srv"))
+            com_release(w.get("tex"))
+        self.v2_widgets.clear()
         self._release_frame_gpu(self.prev_frame)
         self._release_frame_gpu(self.cur_frame)
         for rt in (self.rt_bg_cur, self.rt_bg_prev, self.rt_blur_half, self.rt_blur_qtr, self.rt_glass_cur, self.rt_glass_prev):
@@ -2000,6 +2220,167 @@ def _launch_settings_ui(config_dir: Path | None = None, cache_dir: Path | None =
         LOG.error("Failed to open Settings UI: %s", err)
 
 
+def build_photo_focus_event(
+    photo_frame: dict | None,
+    selected_idx: int,
+    *,
+    display_hdr: bool,
+    video_muted: bool,
+    has_audible_media: bool,
+) -> dict:
+    """Build canonical v2 photo_focus event stream per spec §4.3 & docs/hdr-sdr-spec.md §5."""
+    items = (photo_frame or {}).get("items") or []
+    if not items:
+        return {}
+    idx = max(0, min(int(selected_idx), len(items) - 1))
+    it = items[idx]
+    is_vid = str(it.get("kind") or "").lower() == "video"
+    # Strict Output-Aware HDR Badge Contract (docs/hdr-sdr-spec.md §5):
+    # HDR badge is visible ONLY when BOTH display is HDR AND item is native HDR!
+    item_is_hdr = bool(it.get("is_hdr", False))
+    is_hdr_badge_visible = bool(display_hdr and item_is_hdr)
+    date_str = str(it.get("date_display") or it.get("date") or "")
+    rel_age = _format_relative_age(it.get("taken_ts"))
+    return {
+        "date": date_str,
+        "relative_age": rel_age,
+        "location": str(it.get("location") or ""),
+        "camera": str(it.get("camera") or ""),
+        "kind": "video" if is_vid else "photo",
+        "is_hdr_badge_visible": is_hdr_badge_visible,
+        "is_video": is_vid,
+        "is_muted": bool(video_muted),
+        "video_state": "playing" if (is_vid and has_audible_media) else ("silent" if is_vid else ""),
+    }
+
+
+def _extract_output_tone(output: dict) -> str:
+    if output.get("status") == "error":
+        return "critical"
+    hdr = output.get("header")
+    if isinstance(hdr, dict) and isinstance(hdr.get("badge"), dict):
+        t = str(hdr["badge"].get("tone") or "normal")
+        if t in ("critical", "warning", "accent"):
+            return t
+    return "normal"
+
+
+def dispatch_whitelisted_action(
+    action: dict | None,
+    *,
+    instance_id: str | None = None,
+    on_photo_next=None,
+    on_photo_toggle_audio=None,
+    on_photo_toggle_pause=None,
+    on_widget_refresh=None,
+    on_open_url=None,
+) -> bool:
+    """Validate and execute a single whitelisted v2 widget action (spec §6.4)."""
+    if not isinstance(action, dict):
+        return False
+    errs: list[str] = []
+    wsch.validate_action(action, field="action", errors=errs)
+    if errs:
+        LOG.warning("Blocked non-whitelisted widget action: %s", "; ".join(errs))
+        return False
+    atype = action.get("type")
+    if atype == "core.photo_next" and on_photo_next:
+        on_photo_next()
+        return True
+    if atype == "core.photo_toggle_audio" and on_photo_toggle_audio:
+        on_photo_toggle_audio()
+        return True
+    if atype == "core.photo_toggle_pause" and on_photo_toggle_pause:
+        on_photo_toggle_pause()
+        return True
+    if atype == "core.widget_refresh" and on_widget_refresh and instance_id:
+        on_widget_refresh(instance_id)
+        return True
+    if atype == "core.open_url":
+        url = str(action.get("url") or "").strip()
+        if on_open_url:
+            on_open_url(url)
+        else:
+            webbrowser.open(url)
+        return True
+    return False
+
+
+class V2WidgetRenderWorker:
+    """Background worker rendering v2 widget_output.json cards into premultiplied RGBA bytes."""
+
+    def __init__(self, fonts_dir: Path, cache_dir: Path):
+        self._fonts = FontBank(fonts_dir)
+        self._cache_dir = Path(cache_dir)
+        self._lock = threading.Lock()
+        self._pending: dict[tuple[str, str], dict] = {}
+        self._ready: list[dict] = []
+        self._event = threading.Event()
+        self._stopped = False
+        self._thread = threading.Thread(target=self._run, daemon=True, name="luminadesk-v2-widget-render")
+        self._thread.start()
+
+    def request(self, job: dict) -> None:
+        key = (str(job["connector"]), str(job["instance_id"]))
+        with self._lock:
+            self._pending[key] = job
+            self._event.set()
+
+    def render_sync(self, job: dict) -> dict:
+        w_px, h_px, rgba, action_rects = wrend.render_widget_card(
+            job["w"], job["h"], job["output"],
+            scale=job["scale"],
+            corner_radius_px=job["corner_radius_px"],
+            fonts=self._fonts,
+            theme=job.get("theme"),
+            widget_dir=job.get("widget_dir"),
+            cache_dir=self._cache_dir,
+            hovered_action_id=job.get("hovered_action_id"),
+            pressed_action_id=job.get("pressed_action_id"),
+        )
+        return {
+            "connector": job["connector"],
+            "instance_id": job["instance_id"],
+            "w": w_px,
+            "h": h_px,
+            "rgba": rgba,
+            "action_rects": action_rects,
+            "tone": _extract_output_tone(job["output"]),
+            "on_click": job.get("on_click"),
+            "sig": job["sig"],
+        }
+
+    def pop_ready(self) -> list[dict]:
+        with self._lock:
+            if not self._ready:
+                return []
+            out = list(self._ready)
+            self._ready.clear()
+            return out
+
+    def stop(self) -> None:
+        self._stopped = True
+        self._event.set()
+
+    def _run(self) -> None:
+        while not self._stopped:
+            self._event.wait(0.2)
+            self._event.clear()
+            if self._stopped:
+                break
+            while not self._stopped:
+                with self._lock:
+                    if not self._pending:
+                        break
+                    _k, job = self._pending.popitem()
+                try:
+                    rendered = self.render_sync(job)
+                    with self._lock:
+                        self._ready.append(rendered)
+                except Exception as err:
+                    LOG.debug("v2 widget render failed (%s): %s", job.get("instance_id"), err)
+
+
 def run_app(
     windowed: bool = False,
     inspect: bool = False,
@@ -2135,6 +2516,8 @@ def run_app(
         ).start()
 
     state_path = cache / "state.json"
+    health_path = cache / "library_health.json"
+    layout_path = cfg_dir / "layout.json"
     pid_path = cache / "instance.pid"
     reload_req = cache / "reload.req"
     my_pid = str(os.getpid())
@@ -2143,8 +2526,14 @@ def run_app(
 
     state = col.read_json(state_path)
     last_state_mt = state_path.stat().st_mtime if state_path.is_file() else 0.0
+    last_layout_mt = layout_path.stat().st_mtime if layout_path.is_file() else 0.0
     last_music = smtc.snapshot()
     applied_tb_style = "default"
+
+    v2_scheduler: wr.WidgetScheduler | None = None
+    v2_render_worker: V2WidgetRenderWorker | None = None
+    v2_solved_monitors: dict[str, dict] = {}
+    v2_last_sigs: dict[tuple[str, str], str] = {}
 
     surfaces: dict[str, MonitorSurface] = {}
     monitors: list[dict] = []
@@ -2206,7 +2595,7 @@ def run_app(
 
     def _default_focus_mon() -> str | None:
         for name, surf in surfaces.items():
-            if surf.renderer.has_hud:
+            if surf.renderer.has_hud or surf.renderer.v2_mode:
                 return name
         return next(iter(surfaces.keys()), None)
 
@@ -2224,7 +2613,83 @@ def run_app(
                 return cf["bundle"], idx, bool(surf.renderer.hdr_active)
         return None, 0, False
 
-    def _refresh_all_huds() -> None:
+    def _build_v2_context() -> dict:
+        pf_bundle, pf_idx, pf_hdr = _focused_photo_source()
+        has_audible = (_active_audible_video()[0] is not None)
+        return {
+            "state": state,
+            "music": last_music,
+            "photo_focus": build_photo_focus_event(
+                pf_bundle, pf_idx,
+                display_hdr=pf_hdr,
+                video_muted=video_muted,
+                has_audible_media=has_audible,
+            ),
+            "library_health": col.read_json(health_path) or {},
+        }
+
+    def _refresh_v2_widgets(sync_upload: bool = False) -> None:
+        if v2_scheduler is None or v2_render_worker is None:
+            return
+        ctx = _build_v2_context()
+        v2_scheduler.tick(ctx)
+        if sync_upload:
+            try:
+                v2_scheduler.wait_inflight(timeout=3.0)
+            except Exception as err:
+                LOG.debug("Initial v2 widget wait timed out: %s", err)
+        snap = v2_scheduler.snapshot()
+        reg = v2_scheduler._registry
+
+        for name, surf in surfaces.items():
+            if not surf.renderer.v2_widgets:
+                continue
+            own_bundle = surf.renderer.cur_frame["bundle"] if surf.renderer.cur_frame else None
+            theme = {**(settings.get("theme") or {}), **((own_bundle.get("theme") if own_bundle else None) or {})}
+            for iid, wcard in surf.renderer.v2_widgets.items():
+                out = snap.get(iid)
+                if out is None:
+                    continue
+                wid = wcard["widget_id"]
+                rentry = reg.get(wid) or {}
+                man = rentry.get("manifest") if isinstance(rentry.get("manifest"), dict) else {}
+                on_click = (man.get("actions") or {}).get("on_click") if isinstance(man.get("actions"), dict) else None
+                hov_act = surf.renderer.hovered_v2_action_id if surf.renderer.hovered_v2_widget_id == iid else None
+                sig_payload = json.dumps(
+                    [out, theme, wcard["rect_phys"], hov_act],
+                    sort_keys=True, ensure_ascii=False,
+                )
+                key = (name, iid)
+                if not sync_upload and v2_last_sigs.get(key) == sig_payload:
+                    continue
+                v2_last_sigs[key] = sig_payload
+                job = {
+                    "connector": name,
+                    "instance_id": iid,
+                    "w": wcard["rect_phys"][2],
+                    "h": wcard["rect_phys"][3],
+                    "scale": surf.renderer.scale,
+                    "corner_radius_px": wcard["corner_radius_px"],
+                    "output": out,
+                    "theme": theme,
+                    "widget_dir": rentry.get("widget_dir"),
+                    "on_click": on_click,
+                    "hovered_action_id": hov_act,
+                    "pressed_action_id": None,
+                    "sig": sig_payload,
+                }
+                if sync_upload:
+                    rendered = v2_render_worker.render_sync(job)
+                    surf.renderer.upload_v2_widget_rgba(
+                        rendered["instance_id"], rendered["w"], rendered["h"],
+                        rendered["rgba"], rendered["action_rects"],
+                        tone=rendered["tone"], on_click=rendered["on_click"], sig=rendered["sig"],
+                    )
+                    surf.needs_present = True
+                else:
+                    v2_render_worker.request(job)
+
+    def _refresh_all_huds(sync_v2: bool = False) -> None:
         pf_bundle, pf_idx, pf_hdr = _focused_photo_source()
         has_audible = (_active_audible_video()[0] is not None)
         for surf in surfaces.values():
@@ -2234,6 +2699,8 @@ def run_app(
                     photo_frame=pf_bundle, photo_selected_idx=pf_idx, photo_display_hdr=pf_hdr,
                     video_muted=video_muted, has_audible_media=has_audible,
                 )
+        if v2_scheduler is not None:
+            _refresh_v2_widgets(sync_upload=sync_v2)
 
     def _enforce_single_video_player() -> None:
         """Guarantee at most ONE live video decoder plays across all monitors (prevents audio/visual clash)."""
@@ -2251,12 +2718,35 @@ def run_app(
 
     def _sync_surfaces(cfg: dict) -> None:
         nonlocal monitors, applied_tb_style, focused_mon, focused_idx
+        nonlocal v2_scheduler, v2_render_worker, v2_solved_monitors
         monitors = pf.query_all_monitors()
-        desired_modes = pf.resolve_monitor_modes(cfg, monitors)
+        v2_doc = pf.load_v2_layout(cfg_dir)
+        v2_solved_monitors = {}
+
+        if v2_doc is not None:
+            solved = gs.solve_layout(v2_doc, monitors, os_name="windows")
+            desired_modes = {}
+            for m in monitors:
+                cname = m["connector"]
+                mres = solved["monitors"].get(cname)
+                if not mres or not mres.get("enabled"):
+                    desired_modes[cname] = "off"
+                else:
+                    v2_solved_monitors[cname] = mres
+                    desired_modes[cname] = "v2_grid" if (mres.get("widgets") or []) else "gallery_only"
+            if v2_scheduler is None:
+                v2_scheduler = wr.WidgetScheduler(cfg_dir, cache, os_name="windows")
+            else:
+                v2_scheduler.reload_registry()
+            if v2_render_worker is None:
+                v2_render_worker = V2WidgetRenderWorker(fonts_dir, cache)
+        else:
+            desired_modes = pf.resolve_monitor_modes(cfg, monitors)
+
         if windowed:
             # Preview primary monitor only in windowed mode
             prim = next((m for m in monitors if m["primary"]), monitors[0])
-            desired_modes = {prim["connector"]: desired_modes.get(prim["connector"], "hud_and_gallery")}
+            desired_modes = {prim["connector"]: desired_modes.get(prim["connector"], "v2_grid" if v2_doc else "hud_and_gallery")}
 
         # Close disabled, mode-changed, or HDR-toggle-changed surfaces
         hdr_off = str((cfg.get("photo_frame") or {}).get("hdr_output", "auto")).lower() == "off"
@@ -2284,8 +2774,20 @@ def run_app(
                 LOG.error("Failed to create surface for %s: %s", name, err)
 
         is_multi_mon = len(surfaces) > 1
-        for surf in surfaces.values():
+        all_v2_instances: list[dict] = []
+        for name, surf in surfaces.items():
             surf.renderer.multi_monitor = is_multi_mon
+            if name in v2_solved_monitors and surf.renderer.v2_mode:
+                mres = v2_solved_monitors[name]
+                grid_info = mres.get("grid") or {}
+                rad_px = int(grid_info.get("corner_radius_px") or round(22 * surf.renderer.scale))
+                w_list = mres.get("widgets") or []
+                surf.renderer.set_v2_widget_layout(w_list, rad_px)
+                all_v2_instances.extend(w_list)
+
+        if v2_scheduler is not None:
+            v2_scheduler.register_instances(all_v2_instances)
+            v2_last_sigs.clear()
 
         if focused_mon not in surfaces:
             focused_mon = _default_focus_mon()
@@ -2305,6 +2807,8 @@ def run_app(
                     photo_frame=pf_bundle, photo_selected_idx=pf_idx, photo_display_hdr=pf_hdr,
                     video_muted=video_muted, has_audible_media=has_audible,
                 )
+        if v2_scheduler is not None:
+            _refresh_v2_widgets(sync_upload=True)
 
         # Apply taskbar style if changed
         tb_style = str((cfg.get("taskbar") or {}).get("style") or "default").lower()
@@ -2401,18 +2905,28 @@ def run_app(
                             break
                     except OSError:
                         pass
-                if reload_req.is_file():
+                layout_modified = False
+                if layout_path.is_file():
                     try:
-                        reload_req.unlink(missing_ok=True)
+                        lmt = layout_path.stat().st_mtime
+                        if lmt != last_layout_mt:
+                            last_layout_mt = lmt
+                            layout_modified = True
                     except OSError:
                         pass
+                if reload_req.is_file() or layout_modified:
+                    if reload_req.is_file():
+                        try:
+                            reload_req.unlink(missing_ok=True)
+                        except OSError:
+                            pass
                     new_cfg = col.read_json(settings_path)
                     if isinstance(new_cfg, dict):
                         settings = new_cfg
-                        _sync_surfaces(settings)
-                        _refresh_all_huds()
-                        for s in surfaces.values():
-                            s.needs_present = True
+                    _sync_surfaces(settings)
+                    _refresh_all_huds()
+                    for s in surfaces.values():
+                        s.needs_present = True
 
             # Check async HUD & Frame loaders for every active monitor surface
             def _apply_surface_frame(surf: MonitorSurface, loaded_frame: dict) -> None:
@@ -2431,6 +2945,16 @@ def run_app(
                     surf.renderer.set_selected_idx(-1)
                 _refresh_all_huds()
                 surf.needs_present = True
+
+            if v2_render_worker is not None:
+                for rendered in v2_render_worker.pop_ready():
+                    tsurf = surfaces.get(rendered["connector"])
+                    if tsurf is not None and tsurf.renderer.upload_v2_widget_rgba(
+                        rendered["instance_id"], rendered["w"], rendered["h"],
+                        rendered["rgba"], rendered["action_rects"],
+                        tone=rendered["tone"], on_click=rendered["on_click"], sig=rendered["sig"],
+                    ):
+                        tsurf.needs_present = True
 
             for s in surfaces.values():
                 if s.renderer.hud_worker:
@@ -2512,7 +3036,17 @@ def run_app(
                         if exposed:
                             s.renderer.set_cursor_target(float(px), float(py))
                             hov_glass = None
-                            if s.renderer.has_hud:
+                            hov_v2_wid = None
+                            hov_v2_act = None
+                            hov_v2_action_obj = None
+
+                            if s.renderer.v2_widgets:
+                                hov_v2_wid, hov_v2_act, hov_v2_action_obj = s.renderer.hit_test_v2_widget(float(px), float(py))
+                                if hov_v2_wid != s.renderer.hovered_v2_widget_id or hov_v2_act != s.renderer.hovered_v2_action_id:
+                                    s.renderer.set_v2_hovered(hov_v2_wid, hov_v2_act)
+                                    _refresh_v2_widgets()
+                                    s.needs_present = True
+                            elif s.renderer.has_hud:
                                 rhx, rhy, rhw, rhh = s.renderer.hud_rect
                                 hscale = min(rhw / DESIGN_W, rhh / DESIGN_H)
                                 lx = (px - rhx) / hscale
@@ -2523,7 +3057,7 @@ def run_app(
                                         break
 
                             hov_card = -1
-                            if hov_glass is None and s.renderer.cur_frame:
+                            if hov_glass is None and hov_v2_wid is None and s.renderer.cur_frame:
                                 for idx, it in enumerate(s.renderer.cur_frame["bundle"].get("items") or []):
                                     sl = it.get("slot_phys") or {}
                                     if sl.get("x", 0) <= px < sl.get("x", 0) + sl.get("w", 0) and sl.get("y", 0) <= py < sl.get("y", 0) + sl.get("h", 0):
@@ -2536,7 +3070,10 @@ def run_app(
 
                             if just_pressed:
                                 down_pos = (pt.x, pt.y)
-                                if hov_glass == "btn_next":
+                                if hov_v2_wid is not None and hov_v2_action_obj is not None:
+                                    s.renderer.trigger_v2_press(hov_v2_wid)
+                                    s.needs_present = True
+                                elif hov_glass == "btn_next":
                                     s.renderer.trigger_press("btn_next")
                                     s.needs_present = True
                                 elif hov_glass == "btn_audio" and _active_audible_video()[0] is not None:
@@ -2545,7 +3082,40 @@ def run_app(
 
                             if just_released and (now_t - last_click_ts) >= 0.18:
                                 if math.hypot(pt.x - down_pos[0], pt.y - down_pos[1]) < 6.0:
-                                    if hov_glass == "btn_next":
+                                    if hov_v2_wid is not None and hov_v2_action_obj is not None:
+                                        def _act_next():
+                                            nonlocal focused_mon, focused_idx
+                                            focused_mon = s.connector
+                                            focused_idx = 0
+                                            pf.send_control(cache, "next")
+
+                                        def _act_audio():
+                                            nonlocal video_muted
+                                            if _active_audible_video()[0] is not None:
+                                                video_muted = not video_muted
+                                                _sync_audio_player()
+                                                _refresh_all_huds()
+
+                                        def _act_pause():
+                                            nonlocal user_paused
+                                            user_paused = not user_paused
+
+                                        def _act_refresh(iid: str):
+                                            if v2_scheduler is not None:
+                                                v2_scheduler.request_refresh(iid)
+                                                _refresh_v2_widgets()
+
+                                        if dispatch_whitelisted_action(
+                                            hov_v2_action_obj,
+                                            instance_id=hov_v2_wid,
+                                            on_photo_next=_act_next,
+                                            on_photo_toggle_audio=_act_audio,
+                                            on_photo_toggle_pause=_act_pause,
+                                            on_widget_refresh=_act_refresh,
+                                        ):
+                                            last_click_ts = now_t
+                                            s.needs_present = True
+                                    elif hov_glass == "btn_next":
                                         last_click_ts = now_t
                                         focused_mon = s.connector
                                         focused_idx = 0
@@ -2566,8 +3136,13 @@ def run_app(
                                             other_s.needs_present = True
                                         _refresh_all_huds()
                         else:
-                            if s.renderer.hovered_card_idx != -1 or s.renderer.hovered_glass_key is not None:
+                            if (
+                                s.renderer.hovered_card_idx != -1
+                                or s.renderer.hovered_glass_key is not None
+                                or s.renderer.hovered_v2_widget_id is not None
+                            ):
                                 s.renderer.set_hovered(-1, None)
+                                s.renderer.set_v2_hovered(None, None)
                                 s.needs_present = True
 
             # Independent per-monitor cover pause (350ms) & Z-order guard (2s)
@@ -2620,7 +3195,15 @@ def run_app(
             if inspect and (now_t - t0) >= 0.35:
                 out_summary = {}
                 for name, s in surfaces.items():
-                    if s.renderer.has_hud:
+                    if s.renderer.v2_widgets:
+                        first_w = next(iter(s.renderer.v2_widgets.values()))
+                        rx, ry, rw, rh = first_w["rect_phys"]
+                        s.renderer.cursor_x = rx + rw * 0.5
+                        s.renderer.cursor_y = ry + rh * 0.5
+                        s.renderer.cursor_tx = s.renderer.cursor_x
+                        s.renderer.cursor_ty = s.renderer.cursor_y
+                        first_w["hover_spring"].snap(0.7)
+                    elif s.renderer.has_hud:
                         rhx, rhy, rhw, rhh = s.renderer.hud_rect
                         hs = min(rhw / DESIGN_W, rhh / DESIGN_H)
                         s.renderer.cursor_x = rhx + 120.0 * hs
@@ -2632,6 +3215,10 @@ def run_app(
                     cap_ok = s.renderer.draw_frame(settings, state, video_muted=True, capture_path=png_path)
                     out_summary[name] = dict(
                         layout_mode=s.layout_mode,
+                        v2_mode=bool(s.renderer.v2_mode),
+                        scrim_max_alpha=round(float(s.renderer.last_scrim_max_alpha), 5),
+                        widget_count=len(s.renderer.v2_widgets),
+                        widget_ids=list(s.renderer.v2_widgets.keys()),
                         width=s.renderer.width,
                         height=s.renderer.height,
                         scale=s.renderer.scale,
@@ -2681,6 +3268,10 @@ def run_app(
             except Exception:
                 pass
         _stop_audio_player()
+        if v2_render_worker is not None:
+            v2_render_worker.stop()
+        if v2_scheduler is not None:
+            v2_scheduler.shutdown()
         if applied_tb_style != "default":
             apply_taskbar_style("default")
         smtc.stop()

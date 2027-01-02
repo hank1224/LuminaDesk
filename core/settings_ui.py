@@ -27,6 +27,8 @@ sys.path.insert(0, str(ROOT / "core"))
 
 import collector_win as col  # noqa: E402
 import photoframe_win as pf  # noqa: E402
+import widget_runtime as wr  # noqa: E402
+import workspace_paths as wp  # noqa: E402
 
 RUN_KEY_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 RUN_VALUE_NAME = "LuminaDesk"
@@ -515,6 +517,54 @@ def open_settings_window(
     mu_var = tk.BooleanVar(value=bool((settings.get("music") or {}).get("enabled", True)))
     ttk.Checkbutton(r_toggles, text="Show Weather & Air Quality", variable=wx_var, style="Card.TCheckbutton").pack(side="left", padx=(0, 18))
     ttk.Checkbutton(r_toggles, text="Show Now Playing Music (SMTC)", variable=mu_var, style="Card.TCheckbutton").pack(side="left")
+
+    # --- Card 6: v2.0 Workspace & Modular Widgets ---
+    c_v2 = make_card("v2.0 Workspace & Modular Widgets")
+    ttk.Label(c_v2, text=f"Workspace: {cfg_dir}", style="Muted.TLabel").pack(anchor="w", pady=(0, 4))
+    v2_status_var = tk.StringVar(value="")
+    v2_status_lbl = tk.Label(c_v2, textvariable=v2_status_var, bg=CARD, fg=MUTED, font=("Segoe UI", 9), justify="left", wraplength=540, anchor="w")
+    v2_status_lbl.pack(fill="x", pady=(0, 6))
+
+    def _refresh_v2_summary():
+        has_layout = (cfg_dir / "layout.json").is_file()
+        reg = wr.discover_widgets(cfg_dir, current_os="windows")
+        custom_ids = [wid for wid, info in reg.items() if not info.get("is_builtin")]
+        bad_ids = [wid for wid in custom_ids if not reg[wid]["validation"]["ok"]]
+        if not has_layout:
+            v2_status_lbl.configure(fg=MUTED)
+            v2_status_var.set("No layout.json detected (running legacy HUD). Click 'Init v2 Workspace' to enable modular Desktop Grid.")
+        elif bad_ids:
+            v2_status_lbl.configure(fg=WARN)
+            v2_status_var.set(f"v2 Grid Active · {len(custom_ids)} custom widget(s), {len(bad_ids)} invalid: {', '.join(bad_ids[:3])}")
+        else:
+            v2_status_lbl.configure(fg=SUCCESS)
+            v2_status_var.set(f"v2 Grid Active · layout.json ready · {len(custom_ids)} custom widget(s) valid + 6 built-in widgets")
+
+    def _open_workspace_folder():
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        os.startfile(str(cfg_dir))
+
+    def _init_v2_ws():
+        wp.init_workspace(cfg_dir, os_name="windows")
+        _refresh_v2_summary()
+        pf.send_control(cache, "reload")
+        col.atomic_write(cache / "reload.req", f"{os.getpid()}\n")
+        status_lbl.configure(fg=SUCCESS)
+        status_var.set("Initialized v2 workspace and signaled hot-reload.")
+
+    def _reload_v2_now():
+        _refresh_v2_summary()
+        pf.send_control(cache, "reload")
+        col.atomic_write(cache / "reload.req", f"{os.getpid()}\n")
+        status_lbl.configure(fg=SUCCESS)
+        status_var.set("Signaled hot-reload for layout.json & widgets.")
+
+    r_v2_btns = ttk.Frame(c_v2, style="Card.TFrame")
+    r_v2_btns.pack(fill="x", pady=(2, 0))
+    ttk.Button(r_v2_btns, text="Open Workspace", style="Dark.TButton", command=_open_workspace_folder).pack(side="left", padx=(0, 6))
+    ttk.Button(r_v2_btns, text="Init v2 Workspace", style="Dark.TButton", command=_init_v2_ws).pack(side="left", padx=(0, 6))
+    ttk.Button(r_v2_btns, text="Reload Layout & Widgets", style="Dark.TButton", command=_reload_v2_now).pack(side="left")
+    _refresh_v2_summary()
 
     # ---- Footer Actions ----
     def open_log():

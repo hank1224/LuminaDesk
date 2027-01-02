@@ -434,35 +434,21 @@ if ($LASTEXITCODE -ne 0) {
     throw 'Runtime dependency import verification failed (PIL / pillow_heif).'
 }
 
-# 4. Initialize or migrate user config (never overwrites existing user settings)
+# 4. Initialize clean v2.0 user workspace (preserves existing v2 settings/layout/widgets on upgrade)
 Write-Output ''
-Write-Output '[4/6] Initializing user configuration...'
+Write-Output '[4/6] Initializing v2.0 user workspace & CLI shim...'
 New-Item -ItemType Directory -Path $ConfigNorm -Force | Out-Null
 New-Item -ItemType Directory -Path $CacheNorm  -Force | Out-Null
 
-$dstSettings = Join-Path $ConfigNorm 'settings.json'
-$srcSettings = Join-Path $SourceNorm 'config\settings.json'
-$tmplSettings = Join-Path $InstallNorm 'config\settings.example.json'
+# Create SAC-compliant batch CLI entry point (zero unsigned binaries, works from any cwd)
+$cliCmdPath = Join-Path $InstallNorm 'luminadesk.cmd'
+$cliCmdBody = "@echo off`r`nsetlocal`r`n`"%~dp0.venv\Scripts\python.exe`" `"%~dp0core\v2_cli.py`" %*`r`n"
+Write-Utf8NoBom $cliCmdPath $cliCmdBody
 
-if (-not (Test-Path -LiteralPath $dstSettings)) {
-    if ((Test-Path -LiteralPath $srcSettings) -and ((Get-FullPathNormalized $srcSettings) -ne (Get-FullPathNormalized $dstSettings))) {
-        Copy-Item -LiteralPath $srcSettings -Destination $dstSettings -Force
-        Write-Output "  Migrated existing config\settings.json -> $dstSettings"
-    } elseif (Test-Path -LiteralPath $tmplSettings) {
-        Copy-Item -LiteralPath $tmplSettings -Destination $dstSettings -Force
-        Write-Output "  Created $dstSettings from template (built-in demo photos ready)."
-    } else {
-        throw "Template config not found: $tmplSettings"
-    }
-} else {
-    Write-Output "  Preserved existing user config: $dstSettings"
-}
-
-$dstKeys = Join-Path $ConfigNorm 'api_keys.json'
-$srcKeys = Join-Path $SourceNorm 'config\api_keys.json'
-if (-not (Test-Path -LiteralPath $dstKeys) -and (Test-Path -LiteralPath $srcKeys) -and ((Get-FullPathNormalized $srcKeys) -ne (Get-FullPathNormalized $dstKeys))) {
-    Copy-Item -LiteralPath $srcKeys -Destination $dstKeys -Force
-    Write-Output "  Migrated existing config\api_keys.json -> $dstKeys"
+$v2CliPy = Join-Path $InstallNorm 'core\v2_cli.py'
+& $venvPy $v2CliPy init-workspace --workspace $ConfigNorm --os windows
+if ($LASTEXITCODE -ne 0) {
+    throw "Failed to initialize v2.0 workspace at $ConfigNorm"
 }
 
 # 5. Start Menu shortcuts & optional login auto-start

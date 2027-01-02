@@ -59,6 +59,8 @@ from collage_core import (  # noqa: E402
     WIN_CLOUD_PLACEHOLDER_MASK,
     build_library_health,
 )
+import grid_solver as gs  # noqa: E402
+import workspace_paths as wp  # noqa: E402
 DESIGN_W, DESIGN_H = 480, 944
 IMAGE_EXTS = {".heic", ".heif", ".jpg", ".jpeg", ".png", ".webp", ".avif"}
 VIDEO_EXTS = {".mov", ".mp4", ".m4v"}
@@ -1727,6 +1729,23 @@ def normalize_count_weights(raw_weights) -> list[float]:
     return list(DEFAULT_COUNT_WEIGHTS)
 
 
+def apply_effective_max_cards(weights: list[float], max_cards: int) -> list[float]:
+    """Clamp 1..6 card count weights to photo_wall effective_max_cards per spec §4.2."""
+    limit = max(1, min(6, int(max_cards)))
+    clamped = [w if idx < limit else 0.0 for idx, w in enumerate(weights)]
+    if sum(clamped) <= 0.0:
+        clamped = [1.0 if idx < limit else 0.0 for idx in range(6)]
+    return clamped
+
+
+def load_v2_layout(cfg_dir: Path) -> dict | None:
+    """Load v2 layout.json from cfg_dir when present and schema_version == 2."""
+    doc = read_json(Path(cfg_dir) / "layout.json")
+    if isinstance(doc, dict) and doc.get("schema_version") == wp.SCHEMA_VERSION and isinstance(doc.get("monitors"), dict):
+        return doc
+    return None
+
+
 def prepare_next_frame(
     lib: MediaLibrary,
     geocoder: ReverseGeocoder,
@@ -1737,6 +1756,7 @@ def prepare_next_frame(
     layout_mode: str = "hud_and_gallery",
     allow_video: bool = True,
     force_video: bool = False,
+    v2_mon_layout: dict | None = None,
 ) -> dict:
     t_start = time.perf_counter()
     pf_cfg = settings.get("photo_frame", {})
@@ -1744,19 +1764,42 @@ def prepare_next_frame(
         monitor = query_primary_monitor()
     mscale = monitor["scale"]
     W, H = monitor["physical_w"], monitor["physical_h"]
-    hud_rect, gallery_rect = compute_layout_geometry(monitor, settings, layout_mode=layout_mode)
+
+    v2_grid_payload = None
+    effective_max_cards = 6
+    if isinstance(v2_mon_layout, dict) and v2_mon_layout.get("enabled"):
+        pw_info = v2_mon_layout.get("photo_wall")
+        if isinstance(pw_info, dict) and isinstance(pw_info.get("rect_phys"), dict):
+            rp = pw_info["rect_phys"]
+            gallery_rect = (int(rp["x"]), int(rp["y"]), int(rp["w"]), int(rp["h"]))
+            effective_max_cards = int(pw_info.get("effective_max_cards") or 6)
+        else:
+            _, gallery_rect = compute_layout_geometry(monitor, settings, layout_mode="gallery_only")
+        hud_rect = (0, 0, 0, 0)
+        grid_info = v2_mon_layout.get("grid") or {}
+        radius_phys = max(16, int(grid_info.get("corner_radius_px") or round(22 * mscale)))
+        v2_grid_payload = dict(
+            grid=grid_info,
+            photo_wall=pw_info,
+            widgets=v2_mon_layout.get("widgets") or [],
+            reserved_zones=v2_mon_layout.get("reserved_zones") or [],
+            scrim_max_alpha=0.0,
+            corner_radius_px=radius_phys,
+        )
+    else:
+        hud_rect, gallery_rect = compute_layout_geometry(monitor, settings, layout_mode=layout_mode)
+        radius_phys = max(16, round(22 * mscale))
     lang = str(pf_cfg.get("geocode_language") or "en")
     include_videos = bool(pf_cfg.get("include_videos", True)) and bool(allow_video)
     video_prob = max(0.0, min(1.0, float(pf_cfg.get("video_probability", 0.22))))
     boomerang_enabled = bool(pf_cfg.get("boomerang_enabled", True))
     boomerang_max_sec = max(1.0, min(30.0, float(pf_cfg.get("boomerang_max_seconds", 5.0))))
-    radius_phys = max(16, round(22 * mscale))
     mon_tag = re.sub(r"[^A-Za-z0-9]", "", monitor.get("connector", "D1"))
     bundle_id = f"b_{mon_tag}_{int(time.time() * 1000)}_{random.randint(100, 999)}"
     bundle_dir = cache / "frames" / bundle_id
     bundle_dir.mkdir(parents=True, exist_ok=True)
 
-    weights = normalize_count_weights(pf_cfg.get("count_weights"))
+    weights = apply_effective_max_cards(normalize_count_weights(pf_cfg.get("count_weights")), effective_max_cards)
     count = random.choices([1, 2, 3, 4, 5, 6], weights=weights, k=1)[0]
 
     # Unified Video-in-Collage: at most 1 live video card across ALL monitors!
@@ -1807,9 +1850,14 @@ def prepare_next_frame(
 
     gap_phys = max(14, round(20 * mscale))
     ordered, slots = solve_collage(combined, gallery_rect, gap_phys)
+    grad_mode = "gallery_only" if v2_grid_payload is not None else layout_mode
     gradient, theme = compute_spatial_gradient_and_theme(
-        [it["srgb"] for it in ordered], slots, monitor, settings, layout_mode=layout_mode
+        [it["srgb"] for it in ordered], slots, monitor, settings, layout_mode=grad_mode
     )
+    if v2_grid_payload is not None:
+        gradient["scrim_max_alpha"] = 0.0
+        gradient["hud_right_norm"] = 0.0
+        gradient["fade_end_norm"] = 0.0
 
     items_meta = []
     video_slot_index: int | None = None
@@ -1915,27 +1963,35 @@ def prepare_next_frame(
         video=video_payload,
         video_slot_index=video_slot_index,
         items=items_meta,
+        v2_grid=v2_grid_payload,
     )
     return dict(payload=payload, prep_ms=round((time.perf_counter() - t_start) * 1000.0, 1))
 
 
 class FramePrefetcher:
-    def __init__(self, lib: MediaLibrary, geocoder: ReverseGeocoder, cache: Path, on_geo_resolved, monitor: dict, layout_mode: str):
+    def __init__(self, lib: MediaLibrary, geocoder: ReverseGeocoder, cache: Path, on_geo_resolved, monitor: dict, layout_mode: str, v2_mon_layout: dict | None = None):
         self.lib = lib
         self.geocoder = geocoder
         self.cache = cache
         self.on_geo_resolved = on_geo_resolved
         self.monitor = monitor
         self.layout_mode = layout_mode
+        self.v2_mon_layout = v2_mon_layout
         self._lock = threading.Lock()
         self._ready: dict | None = None
         self._thread: threading.Thread | None = None
 
-    def configure(self, monitor: dict, layout_mode: str) -> None:
+    def configure(self, monitor: dict, layout_mode: str, v2_mon_layout: dict | None = None) -> None:
         with self._lock:
-            if monitor["connector"] != self.monitor["connector"] or layout_mode != self.layout_mode or monitor["physical_w"] != self.monitor["physical_w"]:
+            if (
+                monitor["connector"] != self.monitor["connector"]
+                or layout_mode != self.layout_mode
+                or monitor["physical_w"] != self.monitor["physical_w"]
+                or v2_mon_layout != self.v2_mon_layout
+            ):
                 self.monitor = monitor
                 self.layout_mode = layout_mode
+                self.v2_mon_layout = v2_mon_layout
                 self._ready = None
 
     def start(self, settings: dict, allow_video: bool = True) -> None:
@@ -1945,19 +2001,20 @@ class FramePrefetcher:
             snap = json.loads(json.dumps(settings))
             mon = dict(self.monitor)
             lmode = self.layout_mode
+            v2_ml = json.loads(json.dumps(self.v2_mon_layout)) if self.v2_mon_layout is not None else None
             t = threading.Thread(
-                target=self._worker, args=(snap, mon, lmode, allow_video),
+                target=self._worker, args=(snap, mon, lmode, allow_video, v2_ml),
                 daemon=True, name=f"luminadesk-prefetch-{mon['connector']}",
             )
             self._thread = t
             t.start()
 
-    def _worker(self, settings: dict, mon: dict, lmode: str, allow_video: bool) -> None:
+    def _worker(self, settings: dict, mon: dict, lmode: str, allow_video: bool, v2_ml: dict | None = None) -> None:
         try:
             bundle = prepare_next_frame(
                 self.lib, self.geocoder, settings, self.cache,
                 on_geo_resolved=self.on_geo_resolved, monitor=mon, layout_mode=lmode,
-                allow_video=allow_video,
+                allow_video=allow_video, v2_mon_layout=v2_ml,
             )
             with self._lock:
                 if self.layout_mode == lmode and self.monitor["connector"] == mon["connector"]:
@@ -1973,6 +2030,7 @@ class FramePrefetcher:
             t = self._thread
             mon = dict(self.monitor)
             lmode = self.layout_mode
+            v2_ml = json.loads(json.dumps(self.v2_mon_layout)) if self.v2_mon_layout is not None else None
         if ready is None and t and t.is_alive():
             t.join(timeout=8.0)
             with self._lock:
@@ -1985,7 +2043,7 @@ class FramePrefetcher:
         return prepare_next_frame(
             self.lib, self.geocoder, settings, self.cache,
             on_geo_resolved=self.on_geo_resolved, monitor=mon, layout_mode=lmode,
-            allow_video=allow_video, force_video=force_video,
+            allow_video=allow_video, force_video=force_video, v2_mon_layout=v2_ml,
         )
 
 
@@ -2142,9 +2200,33 @@ def run_daemon(
         return _cb
 
     last_settings_mt = 0.0
+    last_layout_mt = 0.0
+    layout_path = cfg_dir / "layout.json"
     settings = col.load_settings(root, cfg_dir)
     monitors = query_all_monitors()
-    modes = resolve_monitor_modes(settings, monitors)
+
+    def _resolve_active_layouts(cfg: dict, mons: list[dict]) -> tuple[dict[str, str], dict[str, dict | None]]:
+        v2_doc = load_v2_layout(cfg_dir)
+        if v2_doc is not None:
+            solved = gs.solve_layout(v2_doc, mons, os_name="windows")
+            out_modes: dict[str, str] = {}
+            out_v2: dict[str, dict | None] = {}
+            for m_item in mons:
+                cname = m_item["connector"]
+                mres = solved["monitors"].get(cname)
+                if not mres or not mres.get("enabled"):
+                    out_modes[cname] = "off"
+                    out_v2[cname] = None
+                else:
+                    out_modes[cname] = "v2_grid" if (mres.get("widgets") or []) else "gallery_only"
+                    out_v2[cname] = mres
+            return out_modes, out_v2
+        base_modes = resolve_monitor_modes(cfg, mons)
+        return base_modes, {m_item["connector"]: None for m_item in mons}
+
+    modes, v2_mon_layouts = _resolve_active_layouts(settings, monitors)
+    if layout_path.is_file():
+        last_layout_mt = layout_path.stat().st_mtime
 
     def _payload_has_video(payload: dict | None) -> bool:
         return bool(payload and any(it.get("kind") == "video" for it in (payload.get("items") or [])))
@@ -2166,12 +2248,13 @@ def run_daemon(
         prefetch_allow_video: bool | None = None,
     ) -> bool:
         name = mon["connector"]
+        v2_ml = v2_mon_layouts.get(name)
         pf_inst = prefetchers.get(name)
         if pf_inst is None:
-            pf_inst = FramePrefetcher(lib, geocoder, cache, make_geo_cb(name, mon["primary"]), mon, lmode)
+            pf_inst = FramePrefetcher(lib, geocoder, cache, make_geo_cb(name, mon["primary"]), mon, lmode, v2_mon_layout=v2_ml)
             prefetchers[name] = pf_inst
         else:
-            pf_inst.configure(mon, lmode)
+            pf_inst.configure(mon, lmode, v2_mon_layout=v2_ml)
 
         t_c = time.perf_counter()
         bundle = pf_inst.take(cfg, allow_video=allow_video, force_video=force_video)
@@ -2217,8 +2300,29 @@ def run_daemon(
             try:
                 W, H = m["physical_w"], m["physical_h"]
                 mscale = m["scale"]
-                hud_rect, gallery_rect = compute_layout_geometry(m, cfg, layout_mode=lmode)
-                radius_phys = max(16, round(22 * mscale))
+                v2_ml = v2_mon_layouts.get(name)
+                v2_grid_payload = None
+                if isinstance(v2_ml, dict) and v2_ml.get("enabled"):
+                    pw_info = v2_ml.get("photo_wall")
+                    if isinstance(pw_info, dict) and isinstance(pw_info.get("rect_phys"), dict):
+                        rp = pw_info["rect_phys"]
+                        gallery_rect = (int(rp["x"]), int(rp["y"]), int(rp["w"]), int(rp["h"]))
+                    else:
+                        _, gallery_rect = compute_layout_geometry(m, cfg, layout_mode="gallery_only")
+                    hud_rect = (0, 0, 0, 0)
+                    grid_info = v2_ml.get("grid") or {}
+                    radius_phys = max(16, int(grid_info.get("corner_radius_px") or round(22 * mscale)))
+                    v2_grid_payload = dict(
+                        grid=grid_info,
+                        photo_wall=pw_info,
+                        widgets=v2_ml.get("widgets") or [],
+                        reserved_zones=v2_ml.get("reserved_zones") or [],
+                        scrim_max_alpha=0.0,
+                        corner_radius_px=radius_phys,
+                    )
+                else:
+                    hud_rect, gallery_rect = compute_layout_geometry(m, cfg, layout_mode=lmode)
+                    radius_phys = max(16, round(22 * mscale))
                 mon_tag = re.sub(r"[^A-Za-z0-9]", "", name)
                 bid = f"b_{mon_tag}_{int(time.time() * 1000)}_{random.randint(100, 999)}"
                 bdir = cache / "frames" / bid
@@ -2245,7 +2349,12 @@ def run_daemon(
                     continue
                 gap_phys = max(14, round(20 * mscale))
                 ordered, slots = solve_collage(decoded, gallery_rect, gap_phys)
-                gradient, theme = compute_spatial_gradient_and_theme([it["srgb"] for it in ordered], slots, m, cfg, layout_mode=lmode)
+                grad_mode = "gallery_only" if v2_grid_payload is not None else lmode
+                gradient, theme = compute_spatial_gradient_and_theme([it["srgb"] for it in ordered], slots, m, cfg, layout_mode=grad_mode)
+                if v2_grid_payload is not None:
+                    gradient["scrim_max_alpha"] = 0.0
+                    gradient["hud_right_norm"] = 0.0
+                    gradient["fade_end_norm"] = 0.0
                 items_meta = []
                 v_slot_idx = None
                 vid_obj = None
@@ -2293,6 +2402,7 @@ def run_daemon(
                     hud_rect_phys=dict(x=hud_rect[0], y=hud_rect[1], w=hud_rect[2], h=hud_rect[3]),
                     radius_phys=radius_phys, gradient=gradient, theme=theme,
                     video=vid_obj, video_slot_index=v_slot_idx, items=items_meta,
+                    v2_grid=v2_grid_payload,
                 )
                 txt = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
                 with payload_lock:
@@ -2303,6 +2413,17 @@ def run_daemon(
 
     prev_tick = time.monotonic()
     while not stopped:
+        layout_changed = False
+        if layout_path.is_file():
+            lmt = layout_path.stat().st_mtime
+            if lmt != last_layout_mt:
+                last_layout_mt = lmt
+                layout_changed = True
+        elif last_layout_mt != 0.0:
+            last_layout_mt = 0.0
+            layout_changed = True
+
+        settings_changed = False
         if settings_path.is_file():
             mt = settings_path.stat().st_mtime
             if mt != last_settings_mt:
@@ -2310,17 +2431,20 @@ def run_daemon(
                 new_s = read_json(settings_path)
                 if isinstance(new_s, dict):
                     settings = new_s
-                    monitors = query_all_monitors()
-                    new_modes = resolve_monitor_modes(settings, monitors)
-                    for m in monitors:
-                        mn = m["connector"]
-                        if new_modes.get(mn) != modes.get(mn):
-                            scheduler.trigger_now(mn)
-                    modes = new_modes
-                    # Invalidate stale prefetched frames when settings change (e.g. weights or video prob)
-                    for pf_inst in prefetchers.values():
-                        with pf_inst._lock:
-                            pf_inst._ready = None
+                    settings_changed = True
+
+        if settings_changed or layout_changed:
+            monitors = query_all_monitors()
+            new_modes, new_v2 = _resolve_active_layouts(settings, monitors)
+            for m in monitors:
+                mn = m["connector"]
+                if layout_changed or new_modes.get(mn) != modes.get(mn) or new_v2.get(mn) != v2_mon_layouts.get(mn):
+                    scheduler.trigger_now(mn)
+            modes = new_modes
+            v2_mon_layouts = new_v2
+            for pf_inst in prefetchers.values():
+                with pf_inst._lock:
+                    pf_inst._ready = None
 
         pf_cfg = settings.get("photo_frame", {})
         raw_src = str(pf_cfg.get("source_dir") or "assets/demo/photos")
@@ -2378,6 +2502,7 @@ def run_daemon(
                             manual_triggers.add(m["connector"])
             elif cmd == "reload":
                 last_settings_mt = 0.0
+                last_layout_mt = 0.0
                 for pf_inst in prefetchers.values():
                     with pf_inst._lock:
                         pf_inst._ready = None
@@ -2386,7 +2511,10 @@ def run_daemon(
                         scheduler.trigger_now(m["connector"])
                         manual_triggers.add(m["connector"])
 
-        sync_gallery = bool((settings.get("monitors") or {}).get("sync_gallery", False))
+        sync_gallery = bool(
+            (settings.get("photo_frame") or {}).get("sync_gallery", False)
+            or (settings.get("monitors") or {}).get("sync_gallery", False)
+        )
         active_mons = [m for m in monitors if modes.get(m["connector"], "off") != "off"]
         active_names = [m["connector"] for m in active_mons]
         paused_names = set(get_paused_monitors()) if (get_paused_monitors is not None and not once) else set()

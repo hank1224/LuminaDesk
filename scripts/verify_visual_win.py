@@ -84,13 +84,30 @@ def main() -> int:
     summary = json.loads(verify_json.read_text(encoding="utf-8"))
     all_ok = bool(summary)
     for name, v in summary.items():
+        v2_tag = f" | v2_widgets={v.get('widget_count', 0)} scrim={v.get('scrim_max_alpha', 0.0)}" if v.get("v2_mode") else ""
         print(
             f"[OK] GPU {name} [{v['layout_mode']}]: {v['width']}x{v['height']} @ {v['scale']}x | "
             f"HDR={v['hdr_active']} Peak={v['peak_nits']} nits | hud_rect={v['hud_rect_phys']} "
-            f"items={v['items']} | Screenshot={v['screenshot_ok']} ({v['screenshot_path']})"
+            f"items={v['items']}{v2_tag} | Screenshot={v['screenshot_ok']} ({v['screenshot_path']})"
         )
         if not v.get("screenshot_ok"):
             all_ok = False
+        if v.get("v2_mode") and float(v.get("scrim_max_alpha", 0.0)) != 0.0:
+            print(f"[FAIL] {name}: v2_mode must have scrim_max_alpha == 0.0 (got {v.get('scrim_max_alpha')})")
+            all_ok = False
+
+    zorder_path = cache / "verify_zorder.json"
+    if zorder_path.is_file():
+        zlist = json.loads(zorder_path.read_text(encoding="utf-8"))
+        defview_z = next((item["z"] for item in zlist if item.get("cls") == "SHELLDLL_DefView"), None)
+        hosts = [item for item in zlist if item.get("cls") == "LuminaDeskHost"]
+        if defview_z is not None and hosts:
+            bad_hosts = [h for h in hosts if h["z"] <= defview_z or not h.get("transparent")]
+            if bad_hosts:
+                print(f"[FAIL] Z-Order violation: defview_z={defview_z}, bad_hosts={bad_hosts}")
+                all_ok = False
+            else:
+                print(f"[OK] Z-Order verified: SHELLDLL_DefView(Z={defview_z}) above {len(hosts)} transparent LuminaDeskHost surface(s)")
     return 0 if all_ok else 1
 
 
