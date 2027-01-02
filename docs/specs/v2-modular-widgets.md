@@ -10,7 +10,7 @@
 
 LuminaDesk v2.0 要同時滿足兩個傳統桌面軟體經常互斥的目標：
 1. **對一般使用者容易安裝與安心升級**：下載官方封裝好的穩定核心引擎即可開箱使用，升級時直接覆蓋核心程式，**絕不破壞個人排版與客製化卡片**。
-2. **保留 Coding Agent 高度客製化空間**：將「照片牆核心體驗」與「資訊卡片呈現」徹底解耦——使用者或 Coding Agent（Antigravity / Claude Code / Cursor / Codex）只需編輯獨立使用者目錄中的純文字設定與輕量腳本，即可自由設計專屬資訊卡片，**完全免重編主程式、不破壞程式碼簽章 / Smart App Control / macOS Photos TCC 權限**。
+2. **保留 Coding Agent 高度客製化空間**：將「照片牆核心體驗」與「資訊卡片呈現」徹底解耦——使用者或 Coding Agent（Antigravity / Claude Code / Cursor / Codex）只需編輯獨立使用者目錄中的純文字設定與輕量腳本，即可自由設計專屬資訊卡片，**完全免重編主程式、不破壞 Windows Smart App Control、macOS ad-hoc CDHash（避免重置 Photos TCC 權限）或未來 Apple Developer ID 公證簽章**。
 
 ### 1.1 雙層不可變邊界（Core Stage vs. Hackable Workspace）
 
@@ -57,7 +57,7 @@ flowchart TB
 LuminaDesk v2.0 採取 **「設計語言與契約一致、底層擁抱各 OS 原生優勢」** 的原則，不強行抹平作業系統本質差異。
 
 ### 2.1 必須嚴格對齊的項目（三平台共享基準）
-1. **視覺與色彩語言**：Spatial RBF 動態環境色、WCAG AA 文字對比底線（`>= 4.5:1`）、液態玻璃三風格（`regular` / `clear` / `frosted`）、圓角比例與間距、`docs/hdr-sdr-spec.md` 所有色彩與 `HDR` 徽章不變量。
+1. **視覺與色彩語言**：Spatial RBF 動態環境色、WCAG AA 文字對比底線（`>= 4.5:1`）、液態玻璃三風格（`regular` / `clear` / `frosted`）、圓角比例與間距、`docs/hdr-sdr-spec.md` 所有色彩、`DynamicRangePolicy` 與 `HDR` 徽章不變量。
 2. **Grid 佈局語意**：統一對齊 macOS Desktop Widget 風格尺寸（`small` / `medium` / `large` / `extraLarge`）與 Photo Wall 邊界約束。
 3. **契約結構**：`layout.json`、`widget.json`、`widget_output.json` 與 `secrets.json` 採用同一份 Schema 定義（為未來外掛生態／分享平台上架預留標準格式）。
 
@@ -66,10 +66,10 @@ LuminaDesk v2.0 採取 **「設計語言與契約一致、底層擁抱各 OS 原
 | 面向 | Windows 11 | Linux (GNOME Wayland) | macOS (Apple Silicon) |
 | :--- | :--- | :--- | :--- |
 | **執行模式** | 單一整合模式 (`full_stage`) | 單一整合模式 (`full_stage`) | **雙模式可選**：<br>1. `full_stage`（預設）<br>2. `native_coexistence`（原生共存） |
-| **照片／影片來源** | 本機同步資料夾（含 iCloud for Windows 離線檔），影片無限循環 | 本機資料夾或唯讀 NTFS 掛載，影片無限循環 | 原生 PhotoKit 直讀 iCloud；本機影片無限循環，純雲端串流單播 1 次回海報＋`Replay` |
+| **照片／影片來源** | 本機同步資料夾（含 iCloud for Windows 離線檔 ＋ 雲端佔位檔零喚回防護），影片無限循環 | 本機資料夾或唯讀 NTFS 掛載（含 `ntfs3` xattr / `ntfs-3g` EIO 防護），影片無限循環 | 原生 PhotoKit 直讀 iCloud；支援照片原檔 (`ORIGINAL`)／快取 (`CACHED`) 與雙影片模式（`"stream"` 720p 單播＋`Replay` ｜ `"original"` 背景下載 `DL xx%` → 原生 HDR 無縫循環） |
 | **桌面圖示層級** | 全程位於 `SHELLDLL_DefView` 下方，零遮擋桌面圖示 | 全程位於 `_backgroundGroup` 下方，與 DING 桌面圖示共存 | `full_stage`：卡片浮層高於 Finder 以啟用原生互動玻璃（透過留白區避開原生圖示/Widget）<br>`native_coexistence`：**無浮層**，照片牆全程穿透於 Finder 與原生 Widget 下方 |
 | **系統遙測範例 Widget** | CPU / RAM / GPU / VRAM / PawnIO 溫度或時脈 | CPU / RAM / NVML GPU / VRAM / hwmon 溫度或時脈 | CPU / 記憶體壓力 & Swap / GPU / 晶片溫度 & 整機瓦數 / 電池 |
-| **自訂腳本執行** | Python 3.12 / PowerShell / 任意可執行檔 | Python 3 / Shell / 任意可執行檔 | `builtin` 與 `http` 零外部相依；`command` 依使用者本機已安裝之直譯器（`sh` / `python3` / `node` 等） |
+| **建置與自訂腳本執行** | Python 3.12 / PowerShell / 任意可執行檔（100% SAC 合規） | Python 3 / Shell / 任意可執行檔 | 維持 `Package.swift` 跨 SDK 編譯旗標（`HAS_MACOS_26_SDK` / `HAS_MACOS_27_SDK`）；`builtin` 與 `http` 零外部相依，`command` 依使用者本機直譯器（`sh` / `python3` / `node` 等） |
 
 ---
 
@@ -153,29 +153,37 @@ Photo Wall 是 LuminaDesk 不可動搖的核心特色，在 Grid 系統中是一
 | `0.50 <= area_ratio < 0.75` | 主螢幕左側 2–3 欄 Widget ＋ 右側約 2/3 照片牆 | **4 張**（自動過濾 5–6 張避免單張過小） |
 | `< 0.50` | 緊湊型照片牆 | **2 張**（維持單張清晰可辨） |
 
-### 4.3 色彩與 `HDR` 徽章不變量
-* Photo Wall 模組對所有 6×2 媒體×螢幕組合、HDR→SDR 標準 Tonemap（`npl=130, hable, desat=0, iec61966-2-1, m=gbr:r=pc`）、線性暗化一致性與輸出感知 `HDR` 徽章（4 項條件），**無條件繼承 [docs/hdr-sdr-spec.md](../hdr-sdr-spec.md)**，不得因模組化重構而有任何降級。
-* 焦點照片更新時，Photo Wall 核心向 Widget Runtime 發布標準唯讀事件流 `photo_focus`（含 `date`, `relative_age`, `location`, `camera`, `kind`, `is_hdr_badge_visible`, `is_video`, `is_muted`, `video_state`），供內建或自訂的 Photo Info / 媒體控制 Widget 訂閱。
+### 4.3 色彩、`DynamicRangePolicy` 與四態品質／`HDR` 徽章不變量
+* Photo Wall 模組對所有 6×2 媒體×螢幕組合、HDR→SDR 標準 Tonemap（`npl=130, hable, desat=0, iec61966-2-1, m=gbr:r=pc`）、線性暗化一致性、macOS 逐螢幕動態範圍閘門（`DynamicRangePolicy`：SDR 螢幕、`sdr_compatibility_mode` 與 720p `stream` 代理一律鎖 `.standard`）以及輸出感知 `HDR` 徽章（4 項條件），**無條件繼承 [docs/hdr-sdr-spec.md](../hdr-sdr-spec.md)**，不得因模組化重構而有任何降級。
+* 焦點照片更新時，Photo Wall 核心向 Widget Runtime 發布標準唯讀事件流 `photo_focus`（含 `date`, `relative_age`, `location`, `camera`, `kind`, `is_hdr_badge_visible`, `media_quality`, `download_progress`, `quality_badge`, `is_video`, `is_muted`, `video_state`），供內建或自訂的 Photo Info / 媒體控制 Widget 完整呈現 `HDR` 與 macOS 四態品質標示（`ORIGINAL` / `CACHED` / `STREAM` / `DL xx%`）。
+
+### 4.4 媒體庫健康度與雲端佔位檔防呆不變量（Windows & Linux）
+* Photo Wall 核心無條件繼承 [docs/architecture.md](../architecture.md) §2.3 的 **`library_health.json`** 與零喚回（zero-recall）掃描契約：
+  * Windows 嚴禁對 `WIN_CLOUD_PLACEHOLDER_MASK` 佔位檔執行 `open()` 或自動 `attrib +P`；Linux 雙系統 NTFS 嚴格遵守 `ntfs3` xattr 與 `ntfs-3g` 前置試讀攔截，絕不寫入唯讀掛載槽。
+  * 當資料夾全為雲端佔位檔、空資料夾或 NTFS 尚未掛載（`local_total == 0`）時，核心自動優雅退回內建 `assets/demo/photos`（`using_demo_fallback: true`）並背景定期重掃，不得黑屏或崩潰。
+  * 健康度提示預設僅呈現於 `CACHE_DIR/library_health.json`、去重日誌與 Settings 視窗，**核心絕不主動於桌面 Grid 疊加警示橫幅**（但允許使用者或 Agent 明確訂閱 `builtin` 的 `library_health` 資料流自建卡片）。
 
 ---
 
-## 5. 使用者工作區目錄規範（OS 慣例）
+## 5. 使用者工作區目錄規範（對齊 v1.0.0 獨立安裝之 OS 慣例）
 
-使用者工作區與核心程式安裝目錄**徹底分離**，各平台遵循自身作業系統慣例（便於系統備份、權限管理與未來外掛生態上架安裝）：
+使用者工作區與核心程式安裝目錄**徹底分離**，直接承接 v1.0.0 三平台獨立安裝器確立的 OS 慣例路徑（便於系統備份、覆蓋升級零搬移與未來外掛生態上架安裝）：
 
 | 平台 | 使用者客製化工作區（`WORKSPACE_DIR`） | 執行期暫存快取（`CACHE_DIR`） | 核心程式安裝目錄（唯讀，升級覆蓋） |
 | :--- | :--- | :--- | :--- |
-| **Windows 11** | `%LOCALAPPDATA%\LuminaDesk\workspace\` | `%LOCALAPPDATA%\LuminaDesk\cache\` | 使用者安裝目錄 / MSIX 套件路徑 |
-| **macOS** | `~/Library/Application Support/LuminaDesk/` | `~/Library/Caches/LuminaDesk/` | `/Applications/LuminaDesk.app` |
-| **Linux** | `${XDG_CONFIG_HOME:-~/.config}/luminadesk/` | `${XDG_CACHE_HOME:-~/.cache}/luminadesk/` | `~/.local/share/luminadesk/`（或系統套件路徑） |
+| **Windows 11** | `%LOCALAPPDATA%\LuminaDesk\config\` | `%LOCALAPPDATA%\LuminaDesk\cache\` | `%LOCALAPPDATA%\LuminaDesk\app\`（SAC 合規獨立安裝＋`.venv`；未來可選 MSIX） |
+| **macOS** | `~/Library/Application Support/LuminaDesk/` | `~/Library/Caches/LuminaDesk/cache/` | `/Applications/LuminaDesk.app` |
+| **Linux** | `${XDG_CONFIG_HOME:-~/.config}/luminadesk/` | `${XDG_CACHE_HOME:-~/.cache}/luminadesk/` | `${XDG_DATA_HOME:-~/.local/share}/luminadesk/`（或系統套件路徑） |
+
+* **環境變數覆寫與安裝中繼檔**：Windows 與 Linux 繼續支援 v1.0.0 的 `LUMINADESK_CONFIG_DIR`、`LUMINADESK_CACHE_DIR` 覆寫與 Windows `install_meta.json` 路徑解析；開發模式（從 git checkout 啟動且無獨立安裝標記時）仍可回退至 repo 內 `config/` 以利測試。
 
 ### 5.1 `WORKSPACE_DIR` 標準目錄樹
 
 ```text
 <WORKSPACE_DIR>/
-├── settings.json           # 核心設定（相片來源、輪播間隔、HDR 模式、macOS 模式等）
+├── settings.json           # 核心設定（相片來源、輪播間隔、HDR 模式、macOS iCloud 品質與雙模式等）
 ├── layout.json             # 每螢幕 Grid 配置、Photo Wall 範圍、保留區與 Widget 擺放
-├── secrets.json            # 選配：個人 API 金鑰（權限 0600，嚴禁納入分享外掛包）
+├── secrets.json            # 選配：個人 API 金鑰（權限 0600，嚴禁納入分享外掛包；v1 api_keys.json 由此承接）
 ├── CUSTOMIZE.md            # 隨首次啟動自動生成／更新的 Coding Agent 客製化指南
 └── widgets/                # 使用者安裝或由 Coding Agent 撰寫的客製化 Widget
     └── <widget_id>/
@@ -280,7 +288,7 @@ Photo Wall 是 LuminaDesk 不可動搖的核心特色，在 Grid 系統中是一
 
 * **`platforms`**：明確宣告此 Widget 驗證通過的平台陣列（`windows` / `macos` / `linux`）。若某使用者在未列出的平台上載入該 Widget，引擎應在設定與日誌中顯示相容性提醒，而非默默失敗。
 * **`source.type`** 支援三種模式：
-  1. `"builtin"`：直接訂閱核心內部資料流（`telemetry`、`weather`、`photo_focus`、`now_playing`）。
+  1. `"builtin"`：直接訂閱核心內部資料流（`telemetry`、`weather`、`photo_focus`、`now_playing`、`library_health`）。
   2. `"http"`：引擎內建非同步 HTTP GET（支援 `${secret:KEY}` 佔位符由 `secrets.json` 注入），零外部語言相依。
   3. `"command"`：執行指定指令陣列（例如 `["python3", "fetch.py"]`，禁止透過未轉義 shell 字串拼接執行），工作目錄鎖定於該 Widget 目錄，由 stdout 讀取 `widget_output.json`。
 * **`render_mode`**：`"declarative"`（軌道 A）或 `"custom_image"`（軌道 B）。
@@ -381,7 +389,7 @@ Photo Wall 是 LuminaDesk 不可動搖的核心特色，在 Grid 系統中是一
 | `builtin.system_telemetry` | CPU / RAM / GPU / VRAM 四卡 | `large` (`2×2`) 或拆為多張 `small` | 自動依 OS 輸出對應硬體指標（見 §2.2） |
 | `builtin.network` | 網路上下行卡片 | `medium` (`2×1`) | 即時下行／上行速率＋介面狀態 |
 | `builtin.now_playing` | 媒體播放資訊（SMTC / AppleScript / MPRIS） | `medium` (`2×1`) | 標題、演出者、播放狀態（無播放時可選自動淡隱） |
-| `builtin.photo_info` | Photo Info 卡 ＋ `HDR` 徽章 ＋ 控制按鈕 | `large` (`2×2`) 或 `medium` (`2×1`) | 訂閱核心 `photo_focus` 事件流，嚴格依 §4.3 規則顯示 `HDR` 徽章，內嵌 `Next` / `Mute-Replay` 按鈕 |
+| `builtin.photo_info` | Photo Info 卡 ＋ `HDR`／四態品質徽章 ＋ 控制按鈕 | `large` (`2×2`) 或 `medium` (`2×1`) | 訂閱核心 `photo_focus` 事件流，嚴格依 §4.3 規則顯示 `HDR` 與 macOS 四態品質徽章（`ORIGINAL` / `CACHED` / `STREAM` / `DL xx%`），內嵌 `Next` / `Mute-Replay` 按鈕 |
 
 ---
 
@@ -402,7 +410,7 @@ Photo Wall 是 LuminaDesk 不可動搖的核心特色，在 Grid 系統中是一
   1. **銷毀或停用所有 `DesktopInteractionPanel` 浮層視窗**（桌面圖示層上方零自建視窗）。
   2. Photo Wall 視窗僅繪製照片牆區域（其餘區域完全透明露出底層系統桌布），且 `ignoresMouseEvents = true`。
   3. 使用者可在 Settings 或 `layout.json` 調整 Photo Wall 佔據位置（例如右半 2/3 或滿版），把左側或右側空出來擺放 macOS 原生 Widget 與桌面資料夾。
-  4. **保留 100% 核心體驗**：原生 `NSImageView` EDR HDR 高光、60fps `AVPlayerLayer` HDR 影片、1–6 張拼貼與線性光淡入淡出皆完整保留。
+  4. **保留 100% 核心體驗**：原生 `NSImageView` EDR HDR 高光、60fps `AVPlayerLayer` HDR 影片（含 `"stream"` 與 `"original"` 雙模式）、逐螢幕 `DynamicRangePolicy`、1–6 張拼貼與線性光淡入淡出皆完整保留。
 
 ### 8.2 系統桌布聯動契約（`setDesktopImageURL`）
 * 每次 Spatial RBF 漸層控制點更新時：
@@ -413,7 +421,7 @@ Photo Wall 是 LuminaDesk 不可動搖的核心特色，在 Grid 系統中是一
 
 ### 8.3 控制與照片資訊呈現
 * 因桌面全程穿透、不擺放按鈕與 Photo Info 卡片，以下功能統一集中於 **macOS Menu Bar 圖示選單**（並可選綁定全域快捷鍵）：
-  * 顯示目前焦點照片摘要（拍攝日期、地點、相機機型、是否為原生 HDR）
+  * 顯示目前焦點照片摘要（拍攝日期、地點、相機機型、`HDR` 狀態與四態品質標示 `ORIGINAL` / `CACHED` / `STREAM` / `DL xx%`）
   * `Next Photo`（立即換下一組）
   * `Mute / Unmute / Replay Video`（影片聲音與雲端單播重播）
   * `Pause / Resume Rotation`
@@ -441,14 +449,15 @@ Photo Wall 是 LuminaDesk 不可動搖的核心特色，在 Grid 系統中是一
 
 ## 10. 遷移與跨平台移植指南
 
-### 10.1 v1.0 → v2.0 自動無損遷移
-v2.0 引擎啟動時若偵測到既有 v1.0 `config/settings.json` 但尚未建立 `layout.json`：
-1. 自動保留使用者的相片來源（`photo_frame.*`）、氣象座標、HDR 設定與玻璃風格。
+### 10.1 v1.0 → v2.0 自動無損遷移與覆蓋升級保護
+v2.0 引擎啟動時若在 `<WORKSPACE_DIR>`（或開發模式的 `<repo>/config/`）偵測到既有 v1.0 `settings.json` 但尚未建立 `layout.json`：
+1. **完整保留 v1.0 所有個人設定**：包括相片來源（`photo_frame.*`）、macOS 專屬 iCloud 選項（`icloud_video_mode`、`prefer_local_cloud_assets`、`sdr_compatibility_mode`）、氣象座標、HDR 設定與玻璃風格。
 2. 依 v1.0 `monitors.*.mode` 自動生成等價的 v2.0 `layout.json`：
    - `hud_and_gallery` → 左側自動配置預設 6 個內建範例 Widget（`clock`, `weather`, `system_telemetry`, `network`, `now_playing`, `photo_info`），右側剩餘空間配置 `photo_wall`。
    - `gallery_only` → `widgets: []`，`photo_wall` 佔滿整個螢幕 `cols × rows`。
    - `off` → `enabled: false`。
-3. 既有 `config/api_keys.json` 欄位自動遷移至 `<WORKSPACE_DIR>/secrets.json`（不刪除舊檔以便回退）。
+3. 既有 `<WORKSPACE_DIR>/api_keys.json`（或 dev checkout 的 `config/api_keys.json`）欄位自動遷移至 `<WORKSPACE_DIR>/secrets.json`（保留舊檔以便回退）。
+4. **獨立安裝器覆蓋升級紅線**：`install_windows.ps1`、`install_linux.sh` 與 macOS DMG 覆蓋更新核心安裝目錄時，**嚴禁刪除或覆寫** `<WORKSPACE_DIR>` 內的 `settings.json`、`layout.json`、`secrets.json` 與 `widgets/`。
 
 ### 10.2 自訂 Widget 跨平台移植指南
 LuminaDesk **不保證所有使用者客製化 Widget 皆可零修改跨三平台執行**，外掛依可移植性分為兩級：
@@ -464,10 +473,11 @@ LuminaDesk **不保證所有使用者客製化 Widget 皆可零修改跨三平�
 
 ### 11.1 明確禁止的反模式
 1. **禁止引入常駐 WebView / Electron / Chromium 來渲染卡片**：會徹底摧毀 LuminaDesk 的低功耗（<1% GPU）、免肥大依賴與原生 16-bit HDR 優勢。
-2. **禁止為了新增客製化 Widget 而重編核心 App 或修改已簽章二進位檔**：會破壞 Windows Smart App Control、macOS Developer ID 公證與 Photos TCC 權限。
+2. **禁止為了新增客製化 Widget 而重編核心 App 或修改已簽章二進位檔**：會破壞 Windows Smart App Control、改變 macOS ad-hoc CDHash（導致 Photos TCC 權限重置）或破壞未來 Apple Developer ID 公證簽章。
 3. **禁止讓單一 Widget 的例外、死循環或超時阻塞主渲染執行緒或照片牆換圖**：所有 `http` / `command` Widget 必須於隔離背景 worker 執行並受硬性 `timeout_seconds` 與退避重試（exponential backoff）管控。
 4. **禁止在 `native_coexistence` 模式下建立任何高於 Finder 的視窗或攔截滑鼠事件**。
-5. **禁止為配合 v2.0 重構而放寬 [docs/hdr-sdr-spec.md](../hdr-sdr-spec.md) 的任何色彩與 `HDR` 徽章回歸門檻**。
+5. **禁止核心引擎自動在桌面 Grid 疊加未經請求的健康警示橫幅**：媒體庫健康度與雲端佔位檔提示須維持 [docs/architecture.md](../architecture.md) §2.3 紅線（僅存於 `library_health.json`、去重日誌與 Settings UI，除非使用者主動配置訂閱 `library_health` 的 Widget）。
+6. **禁止為配合 v2.0 重構而放寬 [docs/hdr-sdr-spec.md](../hdr-sdr-spec.md) 的任何色彩、`DynamicRangePolicy` 與 `HDR` 徽章回歸門檻**。
 
 ### 11.2 v2.0 跨平台自動化回歸驗收門檻（實作階段必過）
 * **Grid Layout Solver 單元測試**：
@@ -475,8 +485,8 @@ LuminaDesk **不保證所有使用者客製化 Widget 皆可零修改跨三平�
   - 驗證 `photo_wall` `min_span` 夾限、面積聯動 `effective_max_cards`（`6 / 4 / 2`）、`reserved_zones` 衝突退避、異常 `layout.json` 安全回退。
 * **Widget Schema & Runtime 測試**：
   - 驗證合法與非法 `widget.json` / `widget_output.json`（含 `..` 路徑穿越攔截、`custom_image` 超限攔截、`command` 超時隔離、`secrets.json` 注入與日誌脫敏）。
-* **v1.0 → v2.0 遷移測試**：
-  - 驗證既有 `settings.example.json` 與自訂雙螢幕設定能無損轉換為合法 `layout.json`。
-* **平台專屬實機驗證**：
-  - **Windows / Linux**：驗證零單邊暗幕 + 逐卡 WCAG AA 對比度 `>= 4.5:1`、桌面圖示 Z-Order 保護、HDR/SDR 回歸測試全過。
-  - **macOS**：驗證 `full_stage`（留白安全區不壓到預留區）與 `native_coexistence`（零浮層視窗、雙檔輪替桌布生效、Menu Bar 控制與原生 HDR 照片/影片正常播放）。
+* **v1.0 → v2.0 遷移與升級覆蓋測試**：
+  - 驗證既有 `settings.example.json`、v1.0 獨立安裝路徑設定與 `api_keys.json` 能無損轉換為合法 `layout.json` / `secrets.json`，且三平台獨立安裝器覆蓋升級時保留 `widgets/` 與個人配置。
+* **平台專屬實機驗證（沿用三平台 CI 與 `verify_*`）**：
+  - **Windows / Linux**：驗證零單邊暗幕 + 逐卡 WCAG AA 對比度 `>= 4.5:1`、桌面圖示 Z-Order 保護、`library_health.json` 雲端佔位檔零喚回與 HDR/SDR 回歸測試全過。
+  - **macOS**：驗證跨 SDK 編譯保護、`full_stage`（留白安全區不壓到預留區）與 `native_coexistence`（零浮層視窗、雙檔輪替桌布生效、Menu Bar 四態品質摘要控制、`DynamicRangePolicy` 與原生 HDR 照片/影片正常播放）。

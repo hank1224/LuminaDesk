@@ -2,7 +2,7 @@ name: Linux Tests & Standalone Packaging Check
 
 on:
   push:
-    branches: [main]
+    branches: [main, v2-dev]
     paths:
       - "platforms/linux/**"
       - "core/color_spec.py"

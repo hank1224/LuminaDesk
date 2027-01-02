@@ -141,6 +141,5 @@ Windows 與 Linux 皆仰賴本機實體檔案（macOS 則透過 PhotoKit 原生�
 
 ## 4. 演進路線
 
-1. **Phase 1（已完成）**：Python 共核 + Windows 11 原生 D3D11/DirectComposition 殼（100% 官方簽章、免編譯、過 Smart App Control）。
-2. **Phase 2（已完成）**：macOS Swift 6 / Metal / `NSGlassEffectView` 原生殼（直讀 PhotoKit iCloud、零依賴 `IOHID` + `AppleSmartBattery` 遙測、全英文設定介面）。
-3. **Phase 3（已完成）**：Linux GNOME Shell 46–50 Wayland 原生 GPU 殼（Cogl GLSL Liquid Glass + Spatial RBF + 16-bit P3 PQ HDR + GTK4/Libadwaita 設定視窗 + 共用 `color_spec.py` / `collage_core.py`），並完整相容 `state.json` / `frame_<monitor>.json` 契約供未來 `wlr-layer-shell` 擴充。
+1. **Phase 1–3（`v1.0.0` 已發佈）**：完成 Windows 11（D3D11/DirectComposition + SAC 獨立安裝）、macOS（Swift 6 / Metal / `NSGlassEffectView` / 四態品質徽章 / `DynamicRangePolicy`）與 Linux（GNOME Shell 46–50 Wayland 16-bit P3 PQ HDR + 獨立安裝）三平台原生殼與自動化發行管線。
+2. **Phase 4（`v2.0` 規劃與演進中，`v2-dev`）**：將「固定照片牆核心」與「使用者／Coding Agent 可客製化 Widget 層」徹底解耦，導入對齊 macOS 風格之 Desktop Grid 與 macOS 原生共存模式（`native_coexistence`）。完整基線契約請見 **[docs/specs/v2-modular-widgets.md](specs/v2-modular-widgets.md)** 與 **[docs/development-workflow.md](development-workflow.md)**。

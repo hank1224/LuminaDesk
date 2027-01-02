@@ -132,6 +132,7 @@ LuminaDesk 採用 **「演算法與契約共核 ＋ 各平台原生 GPU 渲染�
 - ⚖️ **平台特性與取捨**：[docs/platform-windows.md](docs/platform-windows.md) · [docs/platform-macos.md](docs/platform-macos.md) · [docs/platform-linux.md](docs/platform-linux.md)
 - 🏗️ **開發者架構文件**：[docs/architecture.md](docs/architecture.md) — 三平台共享 JSON 契約、HDR 校準與渲染管線。
 - 🎨 **HDR / SDR 色彩規範**：[docs/hdr-sdr-spec.md](docs/hdr-sdr-spec.md) — 跨平台色調映射與 `HDR` 徽章顯示基準。
+- 🧩 **v2.0 模組化規格基線（`v2-dev`）**：[docs/specs/v2-modular-widgets.md](docs/specs/v2-modular-widgets.md) · [開發流程](docs/development-workflow.md) — Desktop Grid、可客製化 Widget 與 macOS 雙模式規範。
 
 ---
 
