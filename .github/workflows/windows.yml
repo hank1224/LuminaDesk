@@ -10,8 +10,11 @@ on:
       - "assets/shaders/luminadesk.hlsl"
       - "assets/pawnio/**"
       - "docs/hdr-sdr-spec.md"
+      - "docs/specs/v2-*.md"
       - "tests/test_core.py"
+      - "tests/test_v2_core.py"
       - "tests/test_windows_install.py"
+      - "tests/fixtures/v2_golden/**"
       - "requirements*.txt"
       - ".github/workflows/windows.yml"
   pull_request:
@@ -22,8 +25,11 @@ on:
       - "assets/shaders/luminadesk.hlsl"
       - "assets/pawnio/**"
       - "docs/hdr-sdr-spec.md"
+      - "docs/specs/v2-*.md"
       - "tests/test_core.py"
+      - "tests/test_v2_core.py"
       - "tests/test_windows_install.py"
+      - "tests/fixtures/v2_golden/**"
       - "requirements*.txt"
       - ".github/workflows/windows.yml"
   workflow_dispatch:
@@ -65,6 +71,10 @@ jobs:
       - name: Run Windows installer, PawnIO & release packaging tests
         shell: powershell
         run: python -m pytest tests/test_windows_install.py -v
+
+      - name: Run v2.0 cross-platform core unit tests
+        shell: powershell
+        run: python -m pytest tests/test_v2_core.py -v
 
       - name: Run core Windows unit tests (CI-safe subset)
         shell: powershell

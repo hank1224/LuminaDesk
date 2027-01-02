@@ -1,0 +1,226 @@
+{
+  "schema_version": 2,
+  "description": "Cross-language golden fixtures for LuminaDesk v2.0 Desktop Grid Layout Solver (shared by Python pytest and macOS Swift Testing).",
+  "cases": [
+    {
+      "name": "win_qhd_125_primary_default",
+      "os": "windows",
+      "macos_desktop_mode": "full_stage",
+      "monitor": {
+        "connector": "DISPLAY1",
+        "primary": true,
+        "physical_w": 2560,
+        "physical_h": 1440,
+        "scale": 1.25,
+        "taskbar_pt": 48.0
+      },
+      "monitor_cfg": {
+        "enabled": true,
+        "reserved_zones": [],
+        "photo_wall": { "enabled": true, "col": 2, "row": 0, "w": 8, "h": 5, "max_cards_override": null },
+        "widgets": [
+          { "instance_id": "clock_1", "widget_id": "builtin.clock", "size": "medium", "col": 0, "row": 0 },
+          { "instance_id": "weather_1", "widget_id": "builtin.weather", "size": "medium", "col": 0, "row": 1 },
+          { "instance_id": "sys_1", "widget_id": "builtin.system_telemetry", "size": "large", "col": 0, "row": 2 },
+          { "instance_id": "photo_1", "widget_id": "builtin.photo_info", "size": "medium", "col": 0, "row": 4 }
+        ]
+      },
+      "expected": {
+        "cols": 10,
+        "rows": 5,
+        "scrim_max_alpha": 0.0,
+        "photo_wall": { "col": 2, "row": 0, "w": 8, "h": 5, "effective_max_cards": 6 },
+        "visible_widget_ids": ["clock_1", "weather_1", "sys_1", "photo_1"],
+        "hidden_widget_ids": [],
+        "warning_codes": []
+      }
+    },
+    {
+      "name": "win_fhd_100_secondary_full_bleed",
+      "os": "windows",
+      "macos_desktop_mode": "full_stage",
+      "monitor": {
+        "connector": "DISPLAY2",
+        "primary": false,
+        "physical_w": 1920,
+        "physical_h": 1080,
+        "scale": 1.0,
+        "taskbar_pt": 48.0
+      },
+      "monitor_cfg": {
+        "enabled": true,
+        "reserved_zones": [],
+        "photo_wall": { "enabled": true, "col": 0, "row": 0, "w": 9, "h": 5, "max_cards_override": null },
+        "widgets": []
+      },
+      "expected": {
+        "cols": 9,
+        "rows": 5,
+        "scrim_max_alpha": 0.0,
+        "photo_wall": { "col": 0, "row": 0, "w": 9, "h": 5, "effective_max_cards": 6 },
+        "visible_widget_ids": [],
+        "hidden_widget_ids": [],
+        "warning_codes": []
+      }
+    },
+    {
+      "name": "win_16_10_mid_photo_wall_4_cards",
+      "os": "windows",
+      "macos_desktop_mode": "full_stage",
+      "monitor": {
+        "connector": "DISPLAY1",
+        "primary": true,
+        "physical_w": 2560,
+        "physical_h": 1600,
+        "scale": 1.5,
+        "taskbar_pt": 48.0
+      },
+      "monitor_cfg": {
+        "enabled": true,
+        "reserved_zones": [],
+        "photo_wall": { "enabled": true, "col": 4, "row": 0, "w": 4, "h": 5, "max_cards_override": null },
+        "widgets": [
+          { "instance_id": "xl_1", "widget_id": "builtin.system_telemetry", "size": "extraLarge", "col": 0, "row": 0 }
+        ]
+      },
+      "expected": {
+        "cols": 8,
+        "rows": 5,
+        "scrim_max_alpha": 0.0,
+        "photo_wall": { "col": 4, "row": 0, "w": 4, "h": 5, "effective_max_cards": 4 },
+        "visible_widget_ids": ["xl_1"],
+        "hidden_widget_ids": [],
+        "warning_codes": []
+      }
+    },
+    {
+      "name": "macos_mbp14_reserved_zone_compact_2_cards",
+      "os": "macos",
+      "macos_desktop_mode": "full_stage",
+      "monitor": {
+        "connector": "MAC-MAIN",
+        "primary": true,
+        "physical_w": 3024,
+        "physical_h": 1964,
+        "scale": 2.0,
+        "menu_bar_pt": 25.0,
+        "dock_pt": 70.0
+      },
+      "monitor_cfg": {
+        "enabled": true,
+        "reserved_zones": [
+          { "col": 6, "row": 0, "w": 1, "h": 4, "reason": "finder_icons" }
+        ],
+        "photo_wall": { "enabled": true, "col": 2, "row": 0, "w": 4, "h": 3, "max_cards_override": null },
+        "widgets": [
+          { "instance_id": "clock_1", "widget_id": "builtin.clock", "size": "medium", "col": 0, "row": 0 },
+          { "instance_id": "oob_1", "widget_id": "builtin.weather", "size": "medium", "col": 0, "row": 4 },
+          { "instance_id": "overlap_reserved", "widget_id": "builtin.network", "size": "small", "col": 6, "row": 1 }
+        ]
+      },
+      "expected": {
+        "cols": 7,
+        "rows": 4,
+        "scrim_max_alpha": 0.0,
+        "photo_wall": { "col": 2, "row": 0, "w": 4, "h": 3, "effective_max_cards": 2 },
+        "visible_widget_ids": ["clock_1"],
+        "hidden_widget_ids": ["oob_1", "overlap_reserved"],
+        "warning_codes": ["widget_out_of_bounds", "widget_overlap"]
+      }
+    },
+    {
+      "name": "macos_native_coexistence_suppresses_widgets",
+      "os": "macos",
+      "macos_desktop_mode": "native_coexistence",
+      "monitor": {
+        "connector": "MAC-MAIN",
+        "primary": true,
+        "physical_w": 3024,
+        "physical_h": 1964,
+        "scale": 2.0,
+        "menu_bar_pt": 25.0,
+        "dock_pt": 70.0
+      },
+      "monitor_cfg": {
+        "enabled": true,
+        "reserved_zones": [],
+        "photo_wall": { "enabled": true, "col": 2, "row": 0, "w": 5, "h": 4, "max_cards_override": null },
+        "widgets": [
+          { "instance_id": "clock_1", "widget_id": "builtin.clock", "size": "medium", "col": 0, "row": 0 }
+        ]
+      },
+      "expected": {
+        "cols": 7,
+        "rows": 4,
+        "scrim_max_alpha": 0.0,
+        "photo_wall": { "col": 2, "row": 0, "w": 5, "h": 4, "effective_max_cards": 4 },
+        "visible_widget_ids": [],
+        "hidden_widget_ids": ["clock_1"],
+        "warning_codes": []
+      }
+    },
+    {
+      "name": "linux_ultrawide_reserved_relocation_and_widget_overlap",
+      "os": "linux",
+      "macos_desktop_mode": "full_stage",
+      "monitor": {
+        "connector": "DP-2",
+        "primary": true,
+        "physical_w": 3440,
+        "physical_h": 1440,
+        "scale": 1.0,
+        "panel_pt": 32.0,
+        "dock_pt": 0.0
+      },
+      "monitor_cfg": {
+        "enabled": true,
+        "reserved_zones": [
+          { "col": 0, "row": 0, "w": 3, "h": 7, "reason": "desktop_icons" }
+        ],
+        "photo_wall": { "enabled": true, "col": 2, "row": 0, "w": 10, "h": 7, "max_cards_override": null },
+        "widgets": [
+          { "instance_id": "overlap_pw", "widget_id": "builtin.clock", "size": "medium", "col": 4, "row": 0 }
+        ]
+      },
+      "expected": {
+        "cols": 14,
+        "rows": 7,
+        "scrim_max_alpha": 0.0,
+        "photo_wall": { "col": 3, "row": 0, "w": 11, "h": 7, "effective_max_cards": 6 },
+        "visible_widget_ids": [],
+        "hidden_widget_ids": ["overlap_pw"],
+        "warning_codes": ["photo_wall_relocated", "widget_overlap"]
+      }
+    },
+    {
+      "name": "win_portrait_photo_wall_min_span_clamped",
+      "os": "windows",
+      "macos_desktop_mode": "full_stage",
+      "monitor": {
+        "connector": "DISPLAY3",
+        "primary": false,
+        "physical_w": 1080,
+        "physical_h": 1920,
+        "scale": 1.0,
+        "taskbar_pt": 48.0
+      },
+      "monitor_cfg": {
+        "enabled": true,
+        "reserved_zones": [],
+        "photo_wall": { "enabled": true, "col": 0, "row": 0, "w": 2, "h": 2, "max_cards_override": null },
+        "widgets": [
+          { "instance_id": "bottom_clock", "widget_id": "builtin.clock", "size": "medium", "col": 0, "row": 7 }
+        ]
+      },
+      "expected": {
+        "cols": 5,
+        "rows": 9,
+        "scrim_max_alpha": 0.0,
+        "photo_wall": { "col": 0, "row": 0, "w": 3, "h": 6, "effective_max_cards": 2 },
+        "visible_widget_ids": ["bottom_clock"],
+        "hidden_widget_ids": [],
+        "warning_codes": ["photo_wall_min_span_clamped"]
+      }
+    }
+  ]
+}

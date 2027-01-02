@@ -62,7 +62,7 @@ gitGraph
 2. **Spec-First 原則**：
    - 若實作過程中發現某平台需要調整 Grid 數學、JSON Schema 或 macOS Mode 2B 行為，**必須先更新 `docs/specs/v2-modular-widgets.md`**，再修改各平台實作，確保三平台永遠對齊同一份契約。
 3. **四階段推進順序（對應 GitHub `v2.0` Milestone）**：
-   - **Stage 1（純邏輯共核與驗證 CLI）**：在 `v2-dev` 先實作跨平台 Grid Layout Solver、JSON Schema 驗證器、`v1→v2` 無損遷移工具與單元測試（無 OS 視窗依賴，三平台 CI 直接驗證）。
+   - **Stage 1（純邏輯共核與驗證 CLI）**：在 `v2-dev` 先實作跨平台 Grid Layout Solver、JSON Schema 驗證器、v2 工作區初始化／自檢 CLI（`init-workspace` / `validate-layout` / `validate-widget` / `reload`）與跨語言 Golden Fixtures 單元測試（無 OS 視窗依賴，三平台 CI 直接驗證）。
    - **Stage 2（單平台垂直試點 + Agent Dogfooding）**：先在單一平台完成完整串接，實際用 Coding Agent 依 `CUSTOMIZE.md` 現場開發 1–2 張全新 Widget 驗證開發手感與隔離性。
    - **Stage 3（三平台對齊與 macOS Mode 2B 驗證）**：依鎖定契約補齊另兩平台、macOS `native_coexistence` 雙檔輪替桌布聯動與三平台獨立安裝器升級無覆蓋驗證。
    - **Stage 4（發佈 `v2.0.0`）**：確認 `release/v1.0` 已保護（如仍有維護需求）且三平台全數通過自動化 CI 與實機驗收後，將 `v2-dev` 合入 `main` 並透過 `.github/workflows/release.yml` 釋出 `v2.0.0`。

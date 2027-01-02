@@ -183,7 +183,7 @@ Photo Wall 是 LuminaDesk 不可動搖的核心特色，在 Grid 系統中是一
 <WORKSPACE_DIR>/
 ├── settings.json           # 核心設定（相片來源、輪播間隔、HDR 模式、macOS iCloud 品質與雙模式等）
 ├── layout.json             # 每螢幕 Grid 配置、Photo Wall 範圍、保留區與 Widget 擺放
-├── secrets.json            # 選配：個人 API 金鑰（權限 0600，嚴禁納入分享外掛包；v1 api_keys.json 由此承接）
+├── secrets.json            # 選配：個人 API 金鑰（權限 0600，嚴禁納入分享外掛包）
 ├── CUSTOMIZE.md            # 隨首次啟動自動生成／更新的 Coding Agent 客製化指南
 └── widgets/                # 使用者安裝或由 Coding Agent 撰寫的客製化 Widget
     └── <widget_id>/
@@ -281,7 +281,7 @@ Photo Wall 是 LuminaDesk 不可動搖的核心特色，在 Grid 系統中是一
     }
   },
   "actions": {
-    "on_click": { "type": "open_url", "url": "https://github.com/hank1224" }
+    "on_click": { "type": "core.open_url", "url": "https://github.com/hank1224" }
   }
 }
 ```
@@ -441,23 +441,22 @@ Photo Wall 是 LuminaDesk 不可動搖的核心特色，在 Grid 系統中是一
    - 禁止把 API Key / Token 寫入 `widget.json` 或腳本中（必須引導使用者存入 `secrets.json` 並以 `${secret:KEY}` 參照）。
    - 禁止設定 `refresh_seconds < 5`（`http` 類不得小於 `30`）以免耗電或觸發 API 限流。
 3. **強制自檢 CLI（Agent 改完必跑）**：
+   - `luminadesk init-workspace`：初始化（或補齊缺少的）v2.0 預設工作區檔案（`settings.json`、`layout.json`、`CUSTOMIZE.md`、`widgets/`）；既有 v2 使用者檔案絕不覆蓋，舊版非 v2 設定檔則直接以乾淨 v2 預設取代。
    - `luminadesk validate-layout`：檢查 Grid 座標、Photo Wall `min_span`、`reserved_zones` 衝突並回報各螢幕實際格數。
    - `luminadesk validate-widget <widget_id>`：檢查 `widget.json` Schema、單次乾跑資料來源並驗證輸出的 `widget_output.json`（含超時與圖片上限檢查）。
    - `luminadesk reload`：觸發執行中引擎即時熱重載，免重啟。
 
 ---
 
-## 10. 遷移與跨平台移植指南
+## 10. 工作區初始化與跨平台移植指南
 
-### 10.1 v1.0 → v2.0 自動無損遷移與覆蓋升級保護
-v2.0 引擎啟動時若在 `<WORKSPACE_DIR>`（或開發模式的 `<repo>/config/`）偵測到既有 v1.0 `settings.json` 但尚未建立 `layout.json`：
-1. **完整保留 v1.0 所有個人設定**：包括相片來源（`photo_frame.*`）、macOS 專屬 iCloud 選項（`icloud_video_mode`、`prefer_local_cloud_assets`、`sdr_compatibility_mode`）、氣象座標、HDR 設定與玻璃風格。
-2. 依 v1.0 `monitors.*.mode` 自動生成等價的 v2.0 `layout.json`：
-   - `hud_and_gallery` → 左側自動配置預設 6 個內建範例 Widget（`clock`, `weather`, `system_telemetry`, `network`, `now_playing`, `photo_info`），右側剩餘空間配置 `photo_wall`。
-   - `gallery_only` → `widgets: []`，`photo_wall` 佔滿整個螢幕 `cols × rows`。
-   - `off` → `enabled: false`。
-3. 既有 `<WORKSPACE_DIR>/api_keys.json`（或 dev checkout 的 `config/api_keys.json`）欄位自動遷移至 `<WORKSPACE_DIR>/secrets.json`（保留舊檔以便回退）。
-4. **獨立安裝器覆蓋升級紅線**：`install_windows.ps1`、`install_linux.sh` 與 macOS DMG 覆蓋更新核心安裝目錄時，**嚴禁刪除或覆寫** `<WORKSPACE_DIR>` 內的 `settings.json`、`layout.json`、`secrets.json` 與 `widgets/`。
+### 10.1 v2.0 乾淨初始化與版本升級策略（不保留 v1 舊設定）
+v2.0 採「**純 v2 工作區優先、零 v1 歷史包袱**」設計（v1.0 並無自訂 Widget 規劃，不額外維護 v1 遷移層）：
+1. **首次啟動 v2.0（無 `schema_version: 2` 設定或尚無 `layout.json`）**：
+   - **不遷移亦不保留 v1.0 舊設定檔**；若目錄內殘留非 v2 的舊 `settings.json`，直接以乾淨的 v2.0 預設組態取代。
+   - 於 `<WORKSPACE_DIR>` 建立完整 v2.0 預設檔案：`settings.json`（`schema_version: 2`）、`layout.json`（主螢幕左側 6 顆內建範例 Widget ＋ 右側 `photo_wall`；副螢幕滿版 `photo_wall`）、`CUSTOMIZE.md` 與空的 `widgets/` 目錄。
+2. **v2.x 後續獨立安裝器覆蓋升級紅線**：
+   - `install_windows.ps1`、`install_linux.sh` 與 macOS DMG 覆蓋更新核心安裝目錄時，**只讀取並完整保留** `<WORKSPACE_DIR>` 內的 v2 設定（`schema_version: 2` 之 `settings.json`、`layout.json`、`secrets.json` 與 `widgets/`），嚴禁覆寫使用者客製化內容。
 
 ### 10.2 自訂 Widget 跨平台移植指南
 LuminaDesk **不保證所有使用者客製化 Widget 皆可零修改跨三平台執行**，外掛依可移植性分為兩級：
@@ -485,8 +484,8 @@ LuminaDesk **不保證所有使用者客製化 Widget 皆可零修改跨三平�
   - 驗證 `photo_wall` `min_span` 夾限、面積聯動 `effective_max_cards`（`6 / 4 / 2`）、`reserved_zones` 衝突退避、異常 `layout.json` 安全回退。
 * **Widget Schema & Runtime 測試**：
   - 驗證合法與非法 `widget.json` / `widget_output.json`（含 `..` 路徑穿越攔截、`custom_image` 超限攔截、`command` 超時隔離、`secrets.json` 注入與日誌脫敏）。
-* **v1.0 → v2.0 遷移與升級覆蓋測試**：
-  - 驗證既有 `settings.example.json`、v1.0 獨立安裝路徑設定與 `api_keys.json` 能無損轉換為合法 `layout.json` / `secrets.json`，且三平台獨立安裝器覆蓋升級時保留 `widgets/` 與個人配置。
+* **v2.0 工作區初始化、升級保護與跨語言 Golden Fixtures 測試**：
+  - 驗證乾淨 v2.0 `WORKSPACE_DIR` 預設生成（非 v2 舊檔直接重置為預設，既有 `schema_version: 2` 檔與 `widgets/` 於覆蓋升級時完整保留），且 Python / Swift 共用 `tests/fixtures/v2_golden/` 測試向量全數通過。
 * **平台專屬實機驗證（沿用三平台 CI 與 `verify_*`）**：
   - **Windows / Linux**：驗證零單邊暗幕 + 逐卡 WCAG AA 對比度 `>= 4.5:1`、桌面圖示 Z-Order 保護、`library_health.json` 雲端佔位檔零喚回與 HDR/SDR 回歸測試全過。
   - **macOS**：驗證跨 SDK 編譯保護、`full_stage`（留白安全區不壓到預留區）與 `native_coexistence`（零浮層視窗、雙檔輪替桌布生效、Menu Bar 四態品質摘要控制、`DynamicRangePolicy` 與原生 HDR 照片/影片正常播放）。

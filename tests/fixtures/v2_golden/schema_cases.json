@@ -1,0 +1,208 @@
+{
+  "schema_version": 2,
+  "description": "Cross-language golden fixtures for LuminaDesk v2.0 widget.json and widget_output.json schema validation.",
+  "manifest_cases": [
+    {
+      "name": "valid_http_tier1_widget",
+      "os": "windows",
+      "expected_ok": true,
+      "manifest": {
+        "schema_version": 2,
+        "id": "user.github_contrib",
+        "name": "GitHub Activity",
+        "version": "1.0.0",
+        "author": "hank1224",
+        "min_engine_version": "2.0.0",
+        "platforms": ["windows", "macos", "linux"],
+        "supported_sizes": ["medium", "large"],
+        "render_mode": "declarative",
+        "refresh_seconds": 300,
+        "timeout_seconds": 10,
+        "source": {
+          "type": "http",
+          "url": "https://api.github.com/users/hank1224/events/public",
+          "headers": {
+            "Accept": "application/vnd.github+json",
+            "Authorization": "Bearer ${secret:GITHUB_TOKEN}"
+          },
+          "mapping": {
+            "title": "GITHUB",
+            "primary_metric": "$.length",
+            "subtitle": "Recent public events"
+          }
+        },
+        "actions": {
+          "on_click": { "type": "core.open_url", "url": "https://github.com/hank1224" }
+        }
+      }
+    },
+    {
+      "name": "reject_http_refresh_below_30s",
+      "os": "windows",
+      "expected_ok": false,
+      "manifest": {
+        "schema_version": 2,
+        "id": "user.fast_poll",
+        "name": "Too Fast",
+        "version": "1.0.0",
+        "author": "tester",
+        "platforms": ["windows"],
+        "supported_sizes": ["small"],
+        "render_mode": "declarative",
+        "refresh_seconds": 10,
+        "timeout_seconds": 5,
+        "source": {
+          "type": "http",
+          "url": "https://example.com/api"
+        }
+      }
+    },
+    {
+      "name": "reject_command_shell_injection_and_traversal",
+      "os": "linux",
+      "expected_ok": false,
+      "manifest": {
+        "schema_version": 2,
+        "id": "user.bad_cmd",
+        "name": "Bad Command",
+        "version": "1.0.0",
+        "author": "tester",
+        "platforms": ["linux"],
+        "supported_sizes": ["medium"],
+        "render_mode": "declarative",
+        "refresh_seconds": 15,
+        "timeout_seconds": 5,
+        "source": {
+          "type": "command",
+          "argv": "python3 ../../evil.py && rm -rf /",
+          "shell": true
+        }
+      }
+    },
+    {
+      "name": "reject_hardcoded_secret_and_javascript_url",
+      "os": "macos",
+      "expected_ok": false,
+      "manifest": {
+        "schema_version": 2,
+        "id": "user.leaky",
+        "name": "Leaky",
+        "version": "1.0.0",
+        "author": "tester",
+        "platforms": ["macos"],
+        "supported_sizes": ["medium"],
+        "render_mode": "declarative",
+        "refresh_seconds": 60,
+        "timeout_seconds": 5,
+        "source": {
+          "type": "http",
+          "url": "https://api.github.com/user",
+          "headers": {
+            "Authorization": "Bearer ghp_1234567890abcdefghijklmnop"
+          }
+        },
+        "actions": {
+          "on_click": { "type": "core.open_url", "url": "javascript:alert(1)" }
+        }
+      }
+    }
+  ],
+  "output_cases": [
+    {
+      "name": "valid_declarative_all_6_blocks",
+      "expected_ok": true,
+      "output": {
+        "schema_version": 2,
+        "render_mode": "declarative",
+        "updated_at": 1798682935.7,
+        "status": "ok",
+        "header": {
+          "title": "SYSTEM",
+          "badge": { "text": "NORMAL", "tone": "accent" }
+        },
+        "blocks": [
+          {
+            "type": "metric_row",
+            "items": [
+              { "label": "CPU", "value": "18%", "sub": "4.2 GHz", "progress": 0.18, "tone": "normal" },
+              { "label": "RAM", "value": "30%", "sub": "10.4 / 32 GB", "ring": 0.30, "tone": "normal" }
+            ]
+          },
+          {
+            "type": "progress_bar",
+            "label": "DISK",
+            "value_label": "62%",
+            "progress": 0.62,
+            "tone": "accent"
+          },
+          {
+            "type": "sparkline",
+            "label": "CPU 60s",
+            "values": [12, 15, 22, 18, 25, 19, 18],
+            "tone": "accent"
+          },
+          {
+            "type": "key_value_list",
+            "rows": [
+              { "key": "GPU", "value": "24% · 46°C", "tone": "normal" },
+              { "key": "NET", "value": "↓ 1.4 MiB/s", "tone": "muted" }
+            ]
+          },
+          {
+            "type": "text_block",
+            "title": "Focus",
+            "body": "Deep work block",
+            "tone": "normal"
+          },
+          {
+            "type": "action_row",
+            "buttons": [
+              { "id": "next", "label": "Next Photo", "action": { "type": "core.photo_next" } },
+              { "id": "mute", "label": "Mute", "action": { "type": "core.photo_toggle_audio" } }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "reject_custom_image_path_traversal",
+      "expected_ok": false,
+      "output": {
+        "schema_version": 2,
+        "render_mode": "custom_image",
+        "updated_at": 1798682935.7,
+        "status": "ok",
+        "image": {
+          "path": "../../secrets.json",
+          "format": "png",
+          "fit": "contain",
+          "padding_pt": 8
+        }
+      }
+    },
+    {
+      "name": "reject_sparkline_over_60_and_non_whitelisted_action",
+      "expected_ok": false,
+      "output": {
+        "schema_version": 2,
+        "render_mode": "declarative",
+        "updated_at": 1798682935.7,
+        "status": "ok",
+        "blocks": [
+          {
+            "type": "sparkline",
+            "label": "Too many",
+            "values": [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61],
+            "tone": "accent"
+          },
+          {
+            "type": "action_row",
+            "buttons": [
+              { "id": "evil", "label": "Exec", "action": { "type": "shell.exec", "cmd": "whoami" } }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}
