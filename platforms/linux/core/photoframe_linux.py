@@ -1083,6 +1083,7 @@ class MediaLibrary:
         self.source_dir: Path | None = None
         self.configured_source_dir: Path | None = None
         self.cloud_placeholder_count: int = 0
+        self.unreadable_paths: set[str] = set()
         self.heic_count: int = 0
         self.jpg_count: int = 0
         self.using_demo_fallback: bool = False
@@ -1090,6 +1091,20 @@ class MediaLibrary:
         self.last_health: dict | None = None
         self._warned_sig: tuple | None = None
         self._cache_dir: Path | None = None
+
+    def has_usable_media(self) -> bool:
+        return any(e["path"] not in self.bad_paths for e in self.photos) or any(
+            e["path"] not in self.bad_paths for e in self.videos
+        )
+
+    def _record_runtime_unreadable(self, path_str: str) -> None:
+        if path_str in self.unreadable_paths:
+            return
+        self.unreadable_paths.add(path_str)
+        self.cloud_placeholder_count += 1
+        usable_p = sum(1 for e in self.photos if e["path"] not in self.bad_paths and e["path"] != path_str)
+        usable_v = sum(1 for e in self.videos if e["path"] not in self.bad_paths and e["path"] != path_str)
+        self._emit_health(True, usable_p, usable_v)
 
     def _emit_health(self, folder_exists: bool, local_photos: int, local_videos: int) -> dict:
         health = build_library_health(
@@ -1132,13 +1147,17 @@ class MediaLibrary:
         *,
         fallback_demo_dir: Path | None = None,
         cache: Path | None = None,
+        clear_bad_paths: bool = False,
     ) -> dict:
         src = Path(source_dir)
+        if clear_bad_paths or (self.configured_source_dir is not None and self.configured_source_dir != src):
+            self.bad_paths.clear()
+            self.unreadable_paths.clear()
         self._cache_dir = Path(cache) if cache is not None else self._cache_dir
         folder_exists = src.is_dir()
         photos: list[dict] = []
         videos: list[dict] = []
-        cloud_n = 0
+        cloud_n = len(self.unreadable_paths)
         heic_n = 0
         jpg_n = 0
 
@@ -1236,6 +1255,7 @@ class MediaLibrary:
             path = Path(entry["path"])
             if entry["path"] in self.bad_paths or not is_readable_media(path):
                 self.bad_paths.add(entry["path"])
+                self._record_runtime_unreadable(entry["path"])
                 continue
             try:
                 vinfo = vlin.probe_video_info(path)
@@ -1291,6 +1311,8 @@ class MediaLibrary:
             entry, item, err_kind = _decode_one(entry)
             if err_kind in ("unreadable", "bad"):
                 self.bad_paths.add(entry["path"])
+                if err_kind == "unreadable":
+                    self._record_runtime_unreadable(entry["path"])
                 continue
             if item is None:
                 continue
@@ -2020,9 +2042,10 @@ def run_daemon(root: Path, cache: Path, once: bool = False, config_dir: Path | N
 
             now = time.monotonic()
             rescan_interval = 120.0 if (lib.cloud_placeholder_count > 0 or lib.using_demo_fallback) else 1800.0
-            if lib.configured_source_dir != src or (now - lib.last_scan) > rescan_interval or (not lib.photos and not lib.videos):
+            periodic_recovery = (now - lib.last_scan) > rescan_interval
+            if lib.configured_source_dir != src or periodic_recovery or not lib.has_usable_media():
                 was_fallback = lib.using_demo_fallback
-                lib.scan(src, fallback_demo_dir=demo_dir, cache=cache)
+                lib.scan(src, fallback_demo_dir=demo_dir, cache=cache, clear_bad_paths=periodic_recovery)
                 if was_fallback and not lib.using_demo_fallback:
                     for pf_inst in prefetchers.values():
                         pf_inst.invalidate()

@@ -469,3 +469,144 @@ def test_all_placeholder_folder_graceful_demo_fallback(tmp_path, monkeypatch):
     assert written["cloud_placeholders"] == 5
     assert written["using_demo_fallback"] is True
 
+
+def test_real_ntfs_offline_attribute_and_progressive_download_lifecycle(tmp_path):
+    """End-to-end real Win32 NTFS FILE_ATTRIBUTE_OFFLINE test (NO mocking!) across 4 stages:
+    1. All files marked OFFLINE -> skipped safely, demo fallback active, prepare_next_frame() renders cleanly.
+    2. Partial download (2 local + 3 OFFLINE) -> switches off demo fallback, renders ONLY local photos, warning stays.
+    3. All downloaded (5 local + 0 OFFLINE) -> severity returns to 'ok', warnings cleared.
+    4. Missing / empty folder -> graceful demo fallback with clear warning.
+    """
+    import ctypes
+    from PIL import Image
+    import photoframe_win as pf
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.SetFileAttributesW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32]
+    k32.SetFileAttributesW.restype = ctypes.c_int
+
+    FILE_ATTRIBUTE_NORMAL = 0x80
+    FILE_ATTRIBUTE_OFFLINE = 0x1000
+
+    icloud_dir = tmp_path / "iCloud Photos" / "Photos"
+    icloud_dir.mkdir(parents=True)
+    files: list[Path] = []
+    for i in range(5):
+        p = icloud_dir / f"IMG_{i:04d}.jpg"
+        Image.new("RGB", (800, 600), (30 + i * 40, 80, 160)).save(p, format="JPEG", quality=92)
+        assert k32.SetFileAttributesW(str(p), FILE_ATTRIBUTE_OFFLINE) != 0
+        files.append(p)
+
+    cache_dir = tmp_path / "cache"
+    demo_dir = ROOT / "assets" / "demo" / "photos"
+    cfg = col.read_json(ROOT / "config" / "settings.example.json")
+    geo = pf.ReverseGeocoder(cache_dir / "geo.json")
+    mon = dict(connector="DISPLAY1", primary=True, x=0, y=0, scale=1.0, physical_w=1920, physical_h=1080, taskbar_h=48)
+
+    try:
+        # Stage 1: 100% real NTFS OFFLINE placeholders -> zero local files, demo fallback renders valid frame
+        lib = pf.MediaLibrary()
+        h1 = lib.scan(icloud_dir, fallback_demo_dir=demo_dir, cache=cache_dir)
+        assert h1["cloud_placeholders"] == 5
+        assert h1["local_photos"] == 0
+        assert h1["using_demo_fallback"] is True
+        assert h1["severity"] == "warning"
+        assert lib.using_demo_fallback is True and len(lib.photos) >= 1
+        for f in files:
+            assert pf.is_readable_media(f) is False
+
+        bundle1 = pf.prepare_next_frame(lib, geo, cfg, cache_dir, monitor=mon, layout_mode="hud_and_gallery", allow_video=False)
+        assert len(bundle1["payload"]["items"]) >= 1
+
+        # Stage 2: 2 files finish downloading (normal NTFS attr), 3 remain OFFLINE
+        for f in files[:2]:
+            assert k32.SetFileAttributesW(str(f), FILE_ATTRIBUTE_NORMAL) != 0
+
+        h2 = lib.scan(icloud_dir, fallback_demo_dir=demo_dir, cache=cache_dir, clear_bad_paths=True)
+        assert h2["local_photos"] == 2
+        assert h2["cloud_placeholders"] == 3
+        assert h2["using_demo_fallback"] is False
+        assert h2["severity"] == "warning"
+        assert {Path(e["path"]).name for e in lib.photos} == {"IMG_0000.jpg", "IMG_0001.jpg"}
+
+        bundle2 = pf.prepare_next_frame(lib, geo, cfg, cache_dir, monitor=mon, layout_mode="hud_and_gallery", allow_video=False)
+        picked_names = {Path(it["path"]).name for it in bundle2["payload"]["items"]}
+        assert picked_names.issubset({"IMG_0000.jpg", "IMG_0001.jpg"})
+
+        # Stage 3: All 5 finish downloading -> full happy path
+        for f in files[2:]:
+            assert k32.SetFileAttributesW(str(f), FILE_ATTRIBUTE_NORMAL) != 0
+
+        h3 = lib.scan(icloud_dir, fallback_demo_dir=demo_dir, cache=cache_dir, clear_bad_paths=True)
+        assert h3["local_photos"] == 5
+        assert h3["cloud_placeholders"] == 0
+        assert h3["using_demo_fallback"] is False
+        assert h3["severity"] == "ok"
+        assert h3["warnings"] == []
+
+        # Stage 4: Missing directory & empty directory both fall back cleanly
+        missing_h = lib.scan(tmp_path / "DoesNotExist", fallback_demo_dir=demo_dir, cache=cache_dir)
+        assert missing_h["folder_exists"] is False
+        assert missing_h["using_demo_fallback"] is True
+        assert missing_h["severity"] == "warning"
+
+        empty_dir = tmp_path / "EmptyFolder"
+        empty_dir.mkdir()
+        empty_h = lib.scan(empty_dir, fallback_demo_dir=demo_dir, cache=cache_dir)
+        assert empty_h["folder_exists"] is True
+        assert empty_h["using_demo_fallback"] is True
+        assert empty_h["severity"] == "warning"
+    finally:
+        for f in files:
+            k32.SetFileAttributesW(str(f), FILE_ATTRIBUTE_NORMAL)
+
+
+def test_icloud_jpeg_only_and_combined_placeholder_scenarios(tmp_path):
+    """Verify real filesystem iCloud JPEG-only (no High Efficiency) and combined JPEG + OFFLINE warnings."""
+    import ctypes
+    from PIL import Image
+    import photoframe_win as pf
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.SetFileAttributesW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32]
+    k32.SetFileAttributesW.restype = ctypes.c_int
+
+    icloud_jpg_dir = tmp_path / "iCloud Photos" / "Photos"
+    icloud_jpg_dir.mkdir(parents=True)
+    jpgs: list[Path] = []
+    for i in range(12):
+        p = icloud_jpg_dir / f"IMG_{i:04d}.jpg"
+        Image.new("RGB", (640, 480), (20 + i * 15, 110, 140)).save(p, format="JPEG")
+        jpgs.append(p)
+
+    # 1. Pure JPEG inside iCloud folder (High Efficiency OFF) -> info hint, still renders SDR cleanly
+    h_info = pf.inspect_library_folder(icloud_jpg_dir)
+    assert h_info["severity"] == "info"
+    assert h_info["local_photos"] == 12 and h_info["heic_count"] == 0 and h_info["jpg_count"] == 12
+    assert any("Download High Efficiency" in w for w in h_info["warnings"])
+
+    cache_dir = tmp_path / "cache"
+    cfg = col.read_json(ROOT / "config" / "settings.example.json")
+    geo = pf.ReverseGeocoder(cache_dir / "geo.json")
+    mon = dict(connector="DISPLAY1", primary=True, x=0, y=0, scale=1.0, physical_w=1920, physical_h=1080, taskbar_h=48)
+    lib = pf.MediaLibrary()
+    lib.scan(icloud_jpg_dir, cache=cache_dir)
+    bundle = pf.prepare_next_frame(lib, geo, cfg, cache_dir, monitor=mon, layout_mode="hud_and_gallery", allow_video=False)
+    assert len(bundle["payload"]["items"]) >= 1
+    assert all(it["is_hdr"] is False for it in bundle["payload"]["items"])
+
+    # 2. Combined: 10 local JPEGs + 2 OFFLINE placeholders -> severity stays 'warning' AND emits BOTH warnings
+    try:
+        for p in jpgs[:2]:
+            assert k32.SetFileAttributesW(str(p), 0x1000) != 0
+        h_both = pf.inspect_library_folder(icloud_jpg_dir)
+        assert h_both["severity"] == "warning"
+        assert h_both["local_photos"] == 10 and h_both["cloud_placeholders"] == 2
+        assert len(h_both["warnings"]) == 2
+        assert any("Always keep on this device" in w for w in h_both["warnings"])
+        assert any("Download High Efficiency" in w for w in h_both["warnings"])
+    finally:
+        for p in jpgs[:2]:
+            k32.SetFileAttributesW(str(p), 0x80)
+
+

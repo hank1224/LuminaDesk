@@ -811,3 +811,82 @@ def test_linux_ntfs_cloud_placeholder_guard_and_demo_fallback(tmp_path, monkeypa
     assert len(lib2.photos) >= 1
     assert health2["using_demo_fallback"] is True
 
+
+def test_linux_ntfs3g_eio_placeholder_and_icloud_jpeg_scenarios(tmp_path, monkeypatch):
+    """Test Linux scenarios without ntfs3 xattr (e.g. ntfs-3g EIO placeholders), iCloud JPEG-only hint,
+    regular JPEG no-false-positive, progressive recovery, and prepare_next_frame() fallback rendering."""
+    import errno
+    import collage_core as cc
+
+    # 1. ntfs-3g mount (no system.ntfs_attrib xattr): placeholders fail open()/read() with EIO
+    ntfs3g_dir = tmp_path / "iCloud Photos" / "Photos"
+    ntfs3g_dir.mkdir(parents=True)
+    stubs = []
+    for i in range(4):
+        p = ntfs3g_dir / f"IMG_STUB_{i}.HEIC"
+        p.write_bytes(b"\x00" * 8192)
+        stubs.append(p)
+
+    def _no_xattr(_path_str, _attr):
+        raise OSError(errno.EOPNOTSUPP, "Operation not supported")
+
+    orig_open = Path.open
+
+    def _eio_on_stubs(self, *args, **kwargs):
+        if self in stubs:
+            raise OSError(errno.EIO, "Input/output error (Windows cloud placeholder)")
+        return orig_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(os, "getxattr", _no_xattr, raising=False)
+    monkeypatch.setattr(Path, "open", _eio_on_stubs)
+
+    cache_dir = tmp_path / "cache"
+    demo_dir = ROOT / "assets" / "demo" / "photos"
+    lib = pf.MediaLibrary()
+    lib.scan(ntfs3g_dir, fallback_demo_dir=demo_dir, cache=cache_dir)
+    assert len(lib.photos) == 4  # scanned without xattr
+    picked = lib.pick_photos(2)
+    assert picked == []
+    assert lib.has_usable_media() is False
+    assert lib.cloud_placeholder_count == 4
+
+    # Recovery rescan immediately falls back to built-in demo photos instead of crashing
+    h_fb = lib.scan(ntfs3g_dir, fallback_demo_dir=demo_dir, cache=cache_dir)
+    assert lib.using_demo_fallback is True
+    assert h_fb["using_demo_fallback"] is True
+    assert h_fb["cloud_placeholders"] == 4
+    assert h_fb["severity"] == "warning"
+    assert len(lib.photos) >= 1
+
+    geo = pf.ReverseGeocoder(cache_dir / "geo.json")
+    cfg = col.read_json(ROOT / "config" / "settings.example.json")
+    mon = dict(
+        connector="HDMI-1", primary=True, x=0, y=0, scale=1.0,
+        physical_w=1920, physical_h=1080, taskbar_h=48, hdr_active=False,
+    )
+    bundle = pf.prepare_next_frame(lib, geo, cfg, cache_dir, monitor=mon, layout_mode="hud_and_gallery", allow_video=False)
+    assert len(bundle["payload"]["items"]) >= 1
+
+    # 2. iCloud folder with 12 local JPEGs (High Efficiency OFF) -> info hint; regular folder -> ok (no false positive)
+    monkeypatch.setattr(Path, "open", orig_open)
+    icloud_jpg = tmp_path / "mnt" / "iCloud Photos" / "Photos"
+    icloud_jpg.mkdir(parents=True)
+    for i in range(12):
+        Image.new("RGB", (640, 480), (40 + i * 10, 90, 150)).save(icloud_jpg / f"P_{i:02d}.jpg", format="JPEG")
+    lib_jpg = pf.MediaLibrary()
+    h_jpg = lib_jpg.scan(icloud_jpg, fallback_demo_dir=demo_dir, cache=cache_dir)
+    assert h_jpg["severity"] == "info"
+    assert h_jpg["local_photos"] == 12 and h_jpg["heic_count"] == 0
+    assert any("Download High Efficiency" in w for w in h_jpg["warnings"])
+
+    regular_jpg = tmp_path / "mnt" / "Wallpapers"
+    regular_jpg.mkdir(parents=True)
+    for i in range(12):
+        Image.new("RGB", (640, 480), (40, 120, 90)).save(regular_jpg / f"W_{i:02d}.jpg", format="JPEG")
+    lib_reg = pf.MediaLibrary()
+    h_reg = lib_reg.scan(regular_jpg, fallback_demo_dir=demo_dir, cache=cache_dir)
+    assert h_reg["severity"] == "ok"
+    assert h_reg["warnings"] == []
+    assert cc.build_library_health(str(regular_jpg), local_photos=12, jpg_count=12, platform_hint="linux")["severity"] == "ok"
+
+

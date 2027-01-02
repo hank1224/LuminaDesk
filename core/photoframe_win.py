@@ -1042,14 +1042,22 @@ class MediaLibrary:
         self.last_health: dict | None = None
         self._warned_sig: tuple | None = None
 
+    def has_usable_media(self) -> bool:
+        return any(e["path"] not in self.bad_paths for e in self.photos) or any(
+            e["path"] not in self.bad_paths for e in self.videos
+        )
+
     def scan(
         self,
         source_dir: Path,
         *,
         fallback_demo_dir: Path | None = None,
         cache: Path | None = None,
+        clear_bad_paths: bool = False,
     ) -> dict:
         src = Path(source_dir)
+        if clear_bad_paths or (self.configured_source_dir is not None and self.configured_source_dir != src):
+            self.bad_paths.clear()
         folder_exists = src.is_dir()
         if folder_exists:
             photos, videos, cloud_n, heic_n, jpg_n, _ = _scan_dir_entries_win(src, bad_paths=self.bad_paths)
@@ -2326,14 +2334,15 @@ def run_daemon(
             raise RuntimeError(f"Source directory not found: {src}")
 
         now = time.monotonic()
+        periodic_recovery = (lib.cloud_placeholder_count > 0 or lib.using_demo_fallback) and (now - lib.last_scan_mono) >= 60.0
         need_rescan = (
             lib.configured_source_dir != src
-            or (not lib.photos and not lib.videos)
-            or ((lib.cloud_placeholder_count > 0 or lib.using_demo_fallback) and (now - lib.last_scan_mono) >= 60.0)
+            or not lib.has_usable_media()
+            or periodic_recovery
         )
         if need_rescan:
             was_fallback = lib.using_demo_fallback
-            lib.scan(src, fallback_demo_dir=demo_dir, cache=cache)
+            lib.scan(src, fallback_demo_dir=demo_dir, cache=cache, clear_bad_paths=periodic_recovery)
             if was_fallback and not lib.using_demo_fallback:
                 LOG.info("Local media is now available in %s; switching back from demo fallback.", src)
                 for pf_inst in prefetchers.values():
