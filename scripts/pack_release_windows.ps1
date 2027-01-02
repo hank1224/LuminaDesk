@@ -63,6 +63,18 @@ function Write-CrLfAscii([string]$PathStr, [string[]]$Lines) {
     [System.IO.File]::WriteAllText($PathStr, $text, $enc)
 }
 
+function Get-Sha256HexLower([string]$FilePath) {
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $stream = [System.IO.File]::OpenRead($FilePath)
+    try {
+        $bytes = $sha.ComputeHash($stream)
+        return (([System.BitConverter]::ToString($bytes) -replace '-', '').ToLowerInvariant())
+    } finally {
+        $stream.Dispose()
+        $sha.Dispose()
+    }
+}
+
 function Copy-DirClean([string]$Src, [string]$Dst) {
     if (-not (Test-Path -LiteralPath $Src)) { return }
     New-Item -ItemType Directory -Path $Dst -Force | Out-Null
@@ -146,6 +158,8 @@ try {
     Write-CrLfAscii (Join-Path $Stage 'Install-LuminaDesk.cmd') @(
         '@echo off',
         'setlocal',
+        'chcp 65001 >nul',
+        'set "PSModulePath="',
         'title LuminaDesk Windows 11 Setup',
         'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\install_windows.ps1" %*',
         'set "EXIT_CODE=%ERRORLEVEL%"',
@@ -165,6 +179,8 @@ try {
     Write-CrLfAscii (Join-Path $Stage 'Uninstall-LuminaDesk.cmd') @(
         '@echo off',
         'setlocal',
+        'chcp 65001 >nul',
+        'set "PSModulePath="',
         'title LuminaDesk Windows 11 Uninstaller',
         'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\uninstall_windows.ps1" %*',
         'set "EXIT_CODE=%ERRORLEVEL%"',
@@ -209,7 +225,7 @@ try {
         $false
     )
 
-    $hash = (Get-FileHash -LiteralPath $ArchivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $hash = Get-Sha256HexLower $ArchivePath
     $shaLine = "$hash  $ArchiveName`n"
     Write-Utf8NoBom $ShaPath $shaLine
 

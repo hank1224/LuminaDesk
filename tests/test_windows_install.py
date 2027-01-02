@@ -22,6 +22,9 @@ pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows-only in
 
 
 def _run_ps(script: Path, *args: str, cwd: Path | None = None, env: dict | None = None) -> subprocess.CompletedProcess:
+    run_env = dict(env if env is not None else os.environ)
+    # Clear PSModulePath so Windows PowerShell 5.1 does not inherit PowerShell 7 (pwsh) modules
+    run_env.pop("PSModulePath", None)
     cmd = [
         "powershell.exe",
         "-NoProfile",
@@ -34,7 +37,7 @@ def _run_ps(script: Path, *args: str, cwd: Path | None = None, env: dict | None 
     return subprocess.run(
         cmd,
         cwd=str(cwd or ROOT),
-        env=env,
+        env=run_env,
         capture_output=True,
         text=True,
         encoding="utf-8",

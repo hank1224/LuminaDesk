@@ -83,11 +83,23 @@ function Get-CpuCompatibility {
     }
 }
 
+function Get-Sha256HexUpper([string]$FilePath) {
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $stream = [System.IO.File]::OpenRead($FilePath)
+    try {
+        $bytes = $sha.ComputeHash($stream)
+        return (([System.BitConverter]::ToString($bytes) -replace '-', '').ToUpperInvariant())
+    } finally {
+        $stream.Dispose()
+        $sha.Dispose()
+    }
+}
+
 function Test-FileSha256AndSignature([string]$FilePath, [string]$ExpectedSha256, [string]$SignerPattern) {
     if (-not (Test-Path -LiteralPath $FilePath -PathType Leaf)) {
         throw "Verification target not found: $FilePath"
     }
-    $actualHash = (Get-FileHash -LiteralPath $FilePath -Algorithm SHA256).Hash.ToUpperInvariant()
+    $actualHash = Get-Sha256HexUpper $FilePath
     $wantHash = $ExpectedSha256.ToUpperInvariant()
     if ($actualHash -ne $wantHash) {
         throw "SHA-256 mismatch for $FilePath! Expected $wantHash, got $actualHash."
@@ -179,7 +191,7 @@ if (-not (Test-Path -LiteralPath $moduleBin)) {
     exit 1
 }
 
-$modHash = (Get-FileHash -LiteralPath $moduleBin -Algorithm SHA256).Hash.ToUpperInvariant()
+$modHash = Get-Sha256HexUpper $moduleBin
 if ($modHash -ne $ModuleExpectedSha256) {
     Write-Error "Bundled AMDFamily17.bin SHA-256 mismatch! Expected $ModuleExpectedSha256, got $modHash."
     exit 1

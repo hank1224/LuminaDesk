@@ -39,7 +39,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install runtime & test dependencies
-        shell: pwsh
+        shell: powershell
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt -r requirements-dev.txt
@@ -61,9 +61,9 @@ jobs:
           }
 
       - name: Run Windows installer, PawnIO & release packaging tests
-        shell: pwsh
+        shell: powershell
         run: python -m pytest tests/test_windows_install.py -v
 
       - name: Run core Windows unit tests (CI-safe subset)
-        shell: pwsh
+        shell: powershell
         run: python -m pytest tests/test_core.py -v -k "not test_win32_telemetry_and_cpu_clock and not test_hdr_sdr_white_calibration_and_example_config"
