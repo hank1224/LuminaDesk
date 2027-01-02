@@ -2,6 +2,7 @@
 """LuminaDesk Windows End-to-End Multi-Monitor Pipeline & GPU Verification."""
 from __future__ import annotations
 
+import argparse
 import json
 from pathlib import Path
 import subprocess
@@ -16,26 +17,34 @@ import photoframe_win as pf  # noqa: E402
 
 
 def main() -> int:
-    cache = col.default_cache_dir()
+    p = argparse.ArgumentParser(description="LuminaDesk Windows End-to-End Verification")
+    p.add_argument("--config-dir", type=Path, default=None)
+    p.add_argument("--cache", type=Path, default=None)
+    args = p.parse_args()
+
+    cfg_dir = col.resolve_config_dir(ROOT, args.config_dir)
+    cache = col.resolve_cache_dir(ROOT, args.cache)
     cache.mkdir(parents=True, exist_ok=True)
     print(f"=== LuminaDesk Multi-Monitor Verification ({ROOT}) ===")
+    print(f"Config: {cfg_dir} | Cache: {cache}")
 
     # 1. Telemetry collector
     t0 = time.perf_counter()
-    col.run(ROOT, cache, once=True)
+    col.run(ROOT, cache, once=True, config_dir=cfg_dir)
     state = json.loads((cache / "state.json").read_text(encoding="utf-8"))
+    wx = state.get("weather") or {}
     print(
         f"[OK] state.json in {(time.perf_counter() - t0) * 1000:.0f} ms | "
         f"CPU={state['cpu']:.1f}% ({state['temperature'].get('clock_ghz')} GHz) "
         f"RAM={state['ram']['percent']:.1f}% "
         f"GPU={state['gpu']['percent']}% ({state['gpu']['celsius']}C) "
         f"CPU_Temp={state['temperature']['celsius']} ({state['temperature']['source']}) "
-        f"Net={state['network']['interface']} Weather={state['weather']['temperature']}C"
+        f"Net={state['network']['interface']} Weather={wx.get('temperature')}C"
     )
 
     # 2. Multi-monitor gallery frame bundles
     t1 = time.perf_counter()
-    pf.run_daemon(ROOT, cache, once=True)
+    pf.run_daemon(ROOT, cache, once=True, config_dir=cfg_dir)
     mons = pf.query_all_monitors()
     print(f"[OK] photoframe_win in {(time.perf_counter() - t1) * 1000:.0f} ms across {len(mons)} monitors:")
     for m in mons:
@@ -55,7 +64,16 @@ def main() -> int:
     verify_json = cache / "verify_state.json"
     verify_json.unlink(missing_ok=True)
     proc = subprocess.run(
-        [str(vpy), str(ROOT / "core" / "gpu_shell.py"), "--inspect", "--no-bg-threads"],
+        [
+            str(vpy),
+            str(ROOT / "core" / "gpu_shell.py"),
+            "--inspect",
+            "--no-bg-threads",
+            "--config-dir",
+            str(cfg_dir),
+            "--cache",
+            str(cache),
+        ],
         timeout=45,
         check=False,
     )

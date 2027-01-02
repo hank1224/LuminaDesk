@@ -75,14 +75,14 @@ LuminaDesk 就是為了解決這三件事而生：**不強迫你挑選「夠好�
 <summary>🔧 想自己手動安裝？（展開查看 Windows 11 / macOS / Linux 快速指令）</summary>
 
 #### Windows 11
+- **Release 發行包（推薦一般使用者）**：下載 `LuminaDesk-vX.Y.Z-windows.zip` 解壓後，雙擊 **`Install-LuminaDesk.cmd`**（自動檢查／安裝官方簽章 Python 3.12 並獨立安裝至 `%LOCALAPPDATA%\LuminaDesk\app`，完成後可安全刪除下載資料夾）。
+- **原始碼安裝**：
 ```powershell
 git clone https://github.com/hank1224/LuminaDesk.git
 cd LuminaDesk
-py -3.12 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-powershell -ExecutionPolicy Bypass -File .\scripts\start_luminadesk.ps1
+powershell -ExecutionPolicy Bypass -File .\scripts\install_windows.ps1
 ```
-雙擊右下角系統匣 LuminaDesk 圖示，將「相片資料夾」指向你的 iCloud Photos 資料夾即可（**重要前置**：在 iCloud for Windows 中請右鍵 Photos 資料夾 → 勾選「**永遠保留在此裝置上**」，避免只剩雲端佔位連結無法讀取）。
+雙擊右下角系統匣 LuminaDesk 圖示（或開始功能表 `LuminaDesk Settings`），將「Photo Folder」指向你的 iCloud Photos 資料夾即可（**重要前置**：在 iCloud for Windows 中請右鍵 Photos 資料夾 → 勾選「**永遠保留在此裝置上**」，避免只剩雲端佔位連結無法讀取）。
 
 #### macOS（Apple Silicon，僅需 Command Line Tools、免裝完整 Xcode）
 ```bash

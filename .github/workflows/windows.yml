@@ -1,0 +1,69 @@
+name: Windows Tests & Standalone Packaging Check
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "core/**"
+      - "scripts/**"
+      - "assets/shaders/luminadesk.hlsl"
+      - "assets/pawnio/**"
+      - "docs/hdr-sdr-spec.md"
+      - "tests/test_core.py"
+      - "tests/test_windows_install.py"
+      - "requirements*.txt"
+      - ".github/workflows/windows.yml"
+  pull_request:
+    paths:
+      - "core/**"
+      - "scripts/**"
+      - "assets/shaders/luminadesk.hlsl"
+      - "assets/pawnio/**"
+      - "docs/hdr-sdr-spec.md"
+      - "tests/test_core.py"
+      - "tests/test_windows_install.py"
+      - "requirements*.txt"
+      - ".github/workflows/windows.yml"
+  workflow_dispatch:
+
+jobs:
+  test-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install runtime & test dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt -r requirements-dev.txt
+
+      - name: Validate PowerShell scripts syntax
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $scripts = Get-ChildItem -Path scripts -Filter '*.ps1'
+          foreach ($s in $scripts) {
+              $tokens = $null
+              $errors = $null
+              [System.Management.Automation.Language.Parser]::ParseFile($s.FullName, [ref]$tokens, [ref]$errors) | Out-Null
+              if ($errors -and $errors.Count -gt 0) {
+                  $msg = ($errors | ForEach-Object { "$($s.Name):$($_.Extent.StartLineNumber): $($_.Message)" }) -join "`n"
+                  throw "PowerShell syntax error(s):`n$msg"
+              }
+              Write-Output "Syntax OK: $($s.Name)"
+          }
+
+      - name: Run Windows installer, PawnIO & release packaging tests
+        shell: pwsh
+        run: python -m pytest tests/test_windows_install.py -v
+
+      - name: Run core Windows unit tests (CI-safe subset)
+        shell: pwsh
+        run: python -m pytest tests/test_core.py -v -k "not test_win32_telemetry_and_cpu_clock and not test_hdr_sdr_white_calibration_and_example_config"

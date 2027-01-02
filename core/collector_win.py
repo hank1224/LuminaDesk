@@ -54,6 +54,54 @@ def default_cache_dir() -> Path:
     return Path(base) / "LuminaDesk" / "cache"
 
 
+def default_install_dir() -> Path:
+    base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+    return Path(base) / "LuminaDesk" / "app"
+
+
+def default_config_dir() -> Path:
+    base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+    return Path(base) / "LuminaDesk" / "config"
+
+
+def read_install_meta(root: Path = ROOT) -> dict:
+    meta = read_json(Path(root) / "install_meta.json")
+    return meta if isinstance(meta, dict) else {}
+
+
+def resolve_config_dir(root: Path = ROOT, config_dir: Path | None = None) -> Path:
+    """Resolve user config directory cleanly across standalone install, dev checkout, and tests."""
+    if config_dir is not None:
+        return Path(config_dir).expanduser().resolve()
+    env_cfg = os.environ.get("LUMINADESK_CONFIG_DIR", "").strip()
+    if env_cfg:
+        return Path(env_cfg).expanduser().resolve()
+    root_res = Path(root).expanduser().resolve()
+    meta = read_install_meta(root_res)
+    if meta.get("config_dir"):
+        return Path(str(meta["config_dir"])).expanduser().resolve()
+    standalone_cfg = default_config_dir()
+    if root_res == default_install_dir().resolve():
+        return standalone_cfg
+    if (root_res / "config" / "settings.json").is_file():
+        return root_res / "config"
+    return root_res / "config"
+
+
+def resolve_cache_dir(root: Path = ROOT, cache_dir: Path | None = None) -> Path:
+    """Resolve runtime cache directory cleanly across standalone install, dev checkout, and tests."""
+    if cache_dir is not None:
+        return Path(cache_dir).expanduser().resolve()
+    env_cache = os.environ.get("LUMINADESK_CACHE_DIR", "").strip()
+    if env_cache:
+        return Path(env_cache).expanduser().resolve()
+    root_res = Path(root).expanduser().resolve()
+    meta = read_install_meta(root_res)
+    if meta.get("cache_dir"):
+        return Path(str(meta["cache_dir"])).expanduser().resolve()
+    return default_cache_dir()
+
+
 def read_json(path: Path, fallback=None):
     try:
         return json.loads(Path(path).read_text(encoding="utf-8"))
@@ -102,8 +150,9 @@ def command(args: list[str], timeout: float = 2.0, strip: bool = True) -> str:
         return ""
 
 
-def load_settings(root: Path = ROOT) -> dict:
-    cfg_path = root / "config" / "settings.json"
+def load_settings(root: Path = ROOT, config_dir: Path | None = None) -> dict:
+    cfg_dir = resolve_config_dir(root, config_dir)
+    cfg_path = cfg_dir / "settings.json"
     s = read_json(cfg_path)
     if not isinstance(s, dict):
         example_path = root / "config" / "settings.example.json"
@@ -720,8 +769,9 @@ def _cwa_float(val):
     return v
 
 
-def _load_api_keys(root: Path) -> dict:
-    return read_json(root / "config" / "api_keys.json", {}) or {}
+def _load_api_keys(root: Path, config_dir: Path | None = None) -> dict:
+    cfg_dir = resolve_config_dir(root, config_dir)
+    return read_json(cfg_dir / "api_keys.json", {}) or {}
 
 
 def parse_open_meteo(payload: dict, fetched_at: float) -> dict:
@@ -905,8 +955,14 @@ def _fetch_moenv_aqi(keys: dict) -> tuple[float | None, float | None]:
     return None, None
 
 
-def fetch_weather(root: Path, w_cfg: dict, cache: Path, previous: dict | None) -> dict | None:
-    keys = _load_api_keys(root)
+def fetch_weather(
+    root: Path,
+    w_cfg: dict,
+    cache: Path,
+    previous: dict | None,
+    config_dir: Path | None = None,
+) -> dict | None:
+    keys = _load_api_keys(root, config_dir)
     weather = None
     if keys.get("cwa_api_key"):
         try:
@@ -1019,8 +1075,9 @@ def date_labels() -> dict:
     )
 
 
-def run(root: Path, cache: Path, once: bool = False) -> None:
-    settings = load_settings(root)
+def run(root: Path, cache: Path, once: bool = False, config_dir: Path | None = None) -> None:
+    cfg_dir = resolve_config_dir(root, config_dir)
+    settings = load_settings(root, cfg_dir)
     cache.mkdir(parents=True, exist_ok=True)
     cpu = CPU()
     net = Network(settings.get("network", {}).get("interface", "auto"))
@@ -1063,9 +1120,9 @@ def run(root: Path, cache: Path, once: bool = False) -> None:
                 w_cfg = settings.get("weather", {})
                 if w_cfg.get("enabled", True):
                     if once:
-                        weather = fetch_weather(root, w_cfg, cache, weather)
+                        weather = fetch_weather(root, w_cfg, cache, weather, config_dir=cfg_dir)
                     elif tick >= next_weather and weather_future is None:
-                        weather_future = executor.submit(fetch_weather, root, w_cfg, cache, weather)
+                        weather_future = executor.submit(fetch_weather, root, w_cfg, cache, weather, cfg_dir)
                         next_weather = tick + max(60.0, float(w_cfg.get("refresh_seconds", 120)))
 
                 percent = cpu.sample()
@@ -1106,9 +1163,11 @@ def run(root: Path, cache: Path, once: bool = False) -> None:
             executor.shutdown(wait=False, cancel_futures=True)
 
 
-def diagnose(root: Path, cache: Path) -> None:
-    s = load_settings(root)
+def diagnose(root: Path, cache: Path, config_dir: Path | None = None) -> None:
+    cfg_dir = resolve_config_dir(root, config_dir)
+    s = load_settings(root, cfg_dir)
     print("LuminaDesk Windows Telemetry Diagnostics")
+    print("Config:", cfg_dir)
     print("Cache:", cache)
     cpu = CPU()
     net = Network(s.get("network", {}).get("interface", "auto"))
@@ -1128,18 +1187,21 @@ def diagnose(root: Path, cache: Path) -> None:
 def main() -> int:
     p = argparse.ArgumentParser(description="LuminaDesk Windows Telemetry Collector")
     p.add_argument("--root", type=Path, default=ROOT)
-    p.add_argument("--cache", type=Path, default=default_cache_dir())
+    p.add_argument("--config-dir", type=Path, default=None)
+    p.add_argument("--cache", type=Path, default=None)
     group = p.add_mutually_exclusive_group()
     group.add_argument("--once", action="store_true")
     group.add_argument("--diagnose", action="store_true")
     args = p.parse_args()
 
+    root_res = args.root.resolve()
+    cache_res = resolve_cache_dir(root_res, args.cache)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     try:
         if args.diagnose:
-            diagnose(args.root.resolve(), args.cache)
+            diagnose(root_res, cache_res, config_dir=args.config_dir)
         else:
-            run(args.root.resolve(), args.cache, once=args.once)
+            run(root_res, cache_res, once=args.once, config_dir=args.config_dir)
         return 0
     except Exception as err:
         LOG.error("%s", err)

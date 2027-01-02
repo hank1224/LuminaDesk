@@ -51,6 +51,10 @@ except ImportError:
 
 LOG = logging.getLogger("luminadesk.gallery")
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT / "core") not in sys.path:
+    sys.path.insert(0, str(ROOT / "core"))
+
+import collector_win as col  # noqa: E402
 DESIGN_W, DESIGN_H = 480, 944
 IMAGE_EXTS = {".heic", ".heif", ".jpg", ".jpeg", ".png", ".webp", ".avif"}
 VIDEO_EXTS = {".mov", ".mp4", ".m4v"}
@@ -1917,11 +1921,13 @@ def run_daemon(
     cache: Path,
     once: bool = False,
     get_paused_monitors=None,
+    config_dir: Path | None = None,
 ) -> None:
     cache.mkdir(parents=True, exist_ok=True)
     ctrl_dir = cache / "ctrl"
     ctrl_dir.mkdir(parents=True, exist_ok=True)
-    settings_path = root / "config" / "settings.json"
+    cfg_dir = col.resolve_config_dir(root, config_dir)
+    settings_path = cfg_dir / "settings.json"
     geocoder = ReverseGeocoder(cache / "geocode_cache.json")
     lib = MediaLibrary()
 
@@ -1959,7 +1965,7 @@ def run_daemon(
         return _cb
 
     last_settings_mt = 0.0
-    settings = read_json(settings_path) or {}
+    settings = col.load_settings(root, cfg_dir)
     monitors = query_all_monitors()
     modes = resolve_monitor_modes(settings, monitors)
 
@@ -2244,17 +2250,20 @@ def run_daemon(
 def main() -> int:
     p = argparse.ArgumentParser(description="LuminaDesk Windows Gallery Engine")
     p.add_argument("--root", type=Path, default=ROOT)
-    p.add_argument("--cache", type=Path, default=default_cache_dir())
+    p.add_argument("--config-dir", type=Path, default=None)
+    p.add_argument("--cache", type=Path, default=None)
     group = p.add_mutually_exclusive_group()
     group.add_argument("--once", action="store_true", help="Generate one frame bundle and exit")
     group.add_argument("--next", action="store_true", help="Advance running daemon to next group")
     args = p.parse_args()
 
+    root_res = args.root.resolve()
+    cache_res = col.resolve_cache_dir(root_res, args.cache)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     try:
         if args.next:
-            return send_control(args.cache, "next")
-        run_daemon(args.root.resolve(), args.cache, once=args.once)
+            return send_control(cache_res, "next")
+        run_daemon(root_res, cache_res, once=args.once, config_dir=args.config_dir)
         return 0
     except Exception as err:
         LOG.error("%s", err)

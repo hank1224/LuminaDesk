@@ -11,6 +11,7 @@ Features:
 """
 from __future__ import annotations
 
+import argparse
 import ctypes
 import json
 import os
@@ -116,15 +117,24 @@ COUNT_PRESETS = {
 }
 
 
-def open_settings_window(root_dir: Path = ROOT, auto_close_ms: int = 0) -> None:
+def open_settings_window(
+    root_dir: Path = ROOT,
+    auto_close_ms: int = 0,
+    config_dir: Path | None = None,
+    cache_dir: Path | None = None,
+) -> None:
     try:
         ctypes.WinDLL("user32").SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
     except Exception:
         pass
 
-    settings_path = root_dir / "config" / "settings.json"
-    cache = col.default_cache_dir()
-    settings = col.read_json(settings_path) or {}
+    cfg_dir = col.resolve_config_dir(root_dir, config_dir)
+    settings_path = cfg_dir / "settings.json"
+    cache = col.resolve_cache_dir(root_dir, cache_dir)
+    try:
+        settings = col.load_settings(root_dir, cfg_dir)
+    except ValueError:
+        settings = {}
     monitors = pf.query_all_monitors()
     mon_modes = pf.resolve_monitor_modes(settings, monitors)
 
@@ -284,7 +294,19 @@ def open_settings_window(root_dir: Path = ROOT, auto_close_ms: int = 0) -> None:
     ttk.Entry(r_dir, textvariable=src_var).pack(side="left", fill="x", expand=True, padx=(0, 6))
 
     def browse_dir():
-        d = filedialog.askdirectory(initialdir=src_var.get() or str(Path.home()), title="Select Photo Folder")
+        cur = src_var.get().strip()
+        init_dir = cur if (cur and Path(cur).is_dir() and cur.replace("\\", "/") != "assets/demo/photos") else ""
+        if not init_dir:
+            for cand in (
+                Path.home() / "Pictures" / "iCloud Photos" / "Photos",
+                Path("D:/Pictures/iCloud Photos/Photos"),
+                Path("D:/Photos/iCloud Photos/Photos"),
+                Path.home() / "Pictures",
+            ):
+                if cand.is_dir():
+                    init_dir = str(cand)
+                    break
+        d = filedialog.askdirectory(initialdir=init_dir or str(Path.home()), title="Select Photo Folder")
         if d:
             src_var.set(d)
 
@@ -512,4 +534,9 @@ def open_settings_window(root_dir: Path = ROOT, auto_close_ms: int = 0) -> None:
 
 
 if __name__ == "__main__":
-    open_settings_window(ROOT)
+    p = argparse.ArgumentParser(description="LuminaDesk Settings UI")
+    p.add_argument("--root", type=Path, default=ROOT)
+    p.add_argument("--config-dir", type=Path, default=None)
+    p.add_argument("--cache", type=Path, default=None)
+    args = p.parse_args()
+    open_settings_window(args.root.resolve(), config_dir=args.config_dir, cache_dir=args.cache)

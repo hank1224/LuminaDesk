@@ -1984,33 +1984,45 @@ def _configure_logging(cache: Path, console: bool = False) -> None:
     )
 
 
-def _launch_settings_ui() -> None:
+def _launch_settings_ui(config_dir: Path | None = None, cache_dir: Path | None = None) -> None:
     pyw = ROOT / ".venv" / "Scripts" / "pythonw.exe"
     py = pyw if pyw.is_file() else Path(sys.executable)
     script = ROOT / "core" / "settings_ui.py"
+    cmd = [str(py), str(script)]
+    if config_dir is not None:
+        cmd.extend(["--config-dir", str(config_dir)])
+    if cache_dir is not None:
+        cmd.extend(["--cache", str(cache_dir)])
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
-        subprocess.Popen([str(py), str(script)], cwd=str(ROOT), creationflags=creationflags)
+        subprocess.Popen(cmd, cwd=str(ROOT), creationflags=creationflags)
     except Exception as err:
         LOG.error("Failed to open Settings UI: %s", err)
 
 
-def run_app(windowed: bool = False, inspect: bool = False, no_bg_threads: bool = False) -> int:
+def run_app(
+    windowed: bool = False,
+    inspect: bool = False,
+    no_bg_threads: bool = False,
+    config_dir: Path | None = None,
+    cache_dir: Path | None = None,
+) -> int:
     try:
         u32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
     except Exception:
         pass
 
-    cache = col.default_cache_dir()
+    cache = col.resolve_cache_dir(ROOT, cache_dir)
     cache.mkdir(parents=True, exist_ok=True)
     _configure_logging(cache, console=inspect)
-    LOG.info("Starting LuminaDesk (windowed=%s inspect=%s)", windowed, inspect)
+    cfg_dir = col.resolve_config_dir(ROOT, config_dir)
+    LOG.info("Starting LuminaDesk (root=%s config=%s cache=%s windowed=%s inspect=%s)", ROOT, cfg_dir, cache, windowed, inspect)
 
     if not windowed and not inspect:
         wait_for_desktop_ready(timeout=30.0)
 
-    settings_path = ROOT / "config" / "settings.json"
-    settings = col.load_settings(ROOT)
+    settings_path = cfg_dir / "settings.json"
+    settings = col.load_settings(ROOT, cfg_dir)
     fonts_dir = ROOT / "assets" / "fonts"
     hinst = k32.GetModuleHandleW(None)
 
@@ -2107,11 +2119,17 @@ def run_app(windowed: bool = False, inspect: bool = False, no_bg_threads: bool =
             return set(paused_monitors)
 
     if not no_bg_threads and not inspect:
-        threading.Thread(target=col.run, args=(ROOT, cache, False), daemon=True, name="luminadesk-collector").start()
+        threading.Thread(
+            target=col.run,
+            args=(ROOT, cache, False),
+            kwargs={"config_dir": cfg_dir},
+            daemon=True,
+            name="luminadesk-collector",
+        ).start()
         threading.Thread(
             target=pf.run_daemon,
             args=(ROOT, cache, False),
-            kwargs={"get_paused_monitors": _get_paused_monitors},
+            kwargs={"get_paused_monitors": _get_paused_monitors, "config_dir": cfg_dir},
             daemon=True,
             name="luminadesk-gallery",
         ).start()
@@ -2336,7 +2354,7 @@ def run_app(windowed: bool = False, inspect: bool = False, no_bg_threads: bool =
 
             if events["tray_open_settings"]:
                 events["tray_open_settings"] = False
-                _launch_settings_ui()
+                _launch_settings_ui(cfg_dir, cache)
 
             if events["tray_menu"]:
                 events["tray_menu"] = False
@@ -2361,7 +2379,7 @@ def run_app(windowed: bool = False, inspect: bool = False, no_bg_threads: bool =
                 cmd = events["tray_cmd"]
                 events["tray_cmd"] = 0
                 if cmd == CMD_SETTINGS:
-                    _launch_settings_ui()
+                    _launch_settings_ui(cfg_dir, cache)
                 elif cmd == CMD_NEXT_ALL:
                     pf.send_control(cache, "next")
                 elif cmd >= CMD_NEXT_MON_BASE and (cmd - CMD_NEXT_MON_BASE) < len(monitors):
@@ -2679,8 +2697,16 @@ def main() -> int:
     p.add_argument("--windowed", action="store_true")
     p.add_argument("--inspect", action="store_true")
     p.add_argument("--no-bg-threads", action="store_true")
+    p.add_argument("--config-dir", type=Path, default=None)
+    p.add_argument("--cache", type=Path, default=None)
     args = p.parse_args()
-    return run_app(windowed=args.windowed, inspect=args.inspect, no_bg_threads=args.no_bg_threads)
+    return run_app(
+        windowed=args.windowed,
+        inspect=args.inspect,
+        no_bg_threads=args.no_bg_threads,
+        config_dir=args.config_dir,
+        cache_dir=args.cache,
+    )
 
 
 if __name__ == "__main__":

@@ -25,37 +25,28 @@
 
 ## 2. Step-by-Step Windows 11 Installation Procedure
 
-### Step 1 — Clone & Verify Python 3.12
-Check if the repository is already cloned; if not, clone it:
+### Step 1 — Standalone One-Click Install (Recommended for End Users)
+For ordinary users downloading a Release ZIP (`LuminaDesk-vX.Y.Z-windows.zip`) or cloning into Downloads, run the SAC-compliant standalone installer (non-admin PowerShell):
 ```powershell
-git clone https://github.com/hank1224/LuminaDesk.git
-cd LuminaDesk
+powershell -ExecutionPolicy Bypass -File .\scripts\install_windows.ps1
 ```
-Verify official Python 3.12 is available:
+This automatically:
+- Verifies an official PSF-signed **Python 3.12** (checking Authenticode signature) or installs `Python.Python.3.12` via `winget`.
+- Deploys immutable runtime files to `%LOCALAPPDATA%\LuminaDesk\app`, strips Mark-of-the-Web (`Unblock-File`), creates `.venv`, and installs signed wheels (`requirements.txt`).
+- Initializes/migrates user config to `%LOCALAPPDATA%\LuminaDesk\config\settings.json` (never overwrites existing user settings).
+- Creates Start Menu shortcuts (`LuminaDesk`, `LuminaDesk Settings`, `Uninstall LuminaDesk`), registers `HKCU\...\Run\LuminaDesk`, and launches LuminaDesk so the downloaded folder can be safely moved or deleted afterward.
+
+For **developer in-place setup** inside a git clone (with `pytest`), pass `-InPlace -Dev -NoAutostart -NoShortcuts -NoLaunch`:
 ```powershell
-py -3.12 --version
+powershell -ExecutionPolicy Bypass -File .\scripts\install_windows.ps1 -InPlace -Dev -NoAutostart -NoShortcuts -NoLaunch
 ```
-If Python 3.12 is missing, instruct the user (or run in a non-admin shell) to install official Python 3.12:
+To cleanly uninstall standalone installs (preserves `%LOCALAPPDATA%\LuminaDesk\config` unless `-Purge` is added):
 ```powershell
-winget install --id Python.Python.3.12 -e --source winget
+powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\LuminaDesk\app\scripts\uninstall_windows.ps1"
 ```
 
-### Step 2 — Create Virtual Environment & Install Signed Wheels
-```powershell
-py -3.12 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install --upgrade pip
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-```
-Runtime packages (`requirements.txt`): `pillow`, `pillow-heif`. For running automated tests (`pytest`), install `requirements-dev.txt`:
-```powershell
-.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
-```
-
-### Step 3 — Discover User's Photo Folder & Personalize `config/settings.json`
-1. Copy the template if `config/settings.json` does not exist yet:
-   ```powershell
-   if (-not (Test-Path .\config\settings.json)) { Copy-Item .\config\settings.example.json .\config\settings.json }
-   ```
+### Step 2 — Discover User's Photo Folder & Personalize `settings.json`
+1. Config location: `%LOCALAPPDATA%\LuminaDesk\config\settings.json` (standalone install) or `config\settings.json` (dev in-place checkout).
 2. Probe common local **iCloud Photos** directories (read-only check):
    - `$env:USERPROFILE\Pictures\iCloud Photos\Photos`
    - `D:\Pictures\iCloud Photos\Photos`
@@ -65,34 +56,27 @@ Runtime packages (`requirements.txt`): `pillow`, `pillow-heif`. For running auto
 3. Ask the user concisely to confirm:
    - Which photo/iCloud folder path to use (or keep built-in `assets/demo/photos` for a quick test).
    - Multi-monitor layout preference (`DISPLAY1`: `hud_and_gallery`, `DISPLAY2`: `gallery_only` with zero HUD/zero whitespace, or `off`; independent vs synced groups).
-   - Weather coordinates (latitude/longitude) — works zero-key globally via **Open-Meteo**; if the user is in Taiwan and wants CWA + MOENV AQI/PM2.5, copy `config/api_keys.example.json` to `config/api_keys.json` and let the user fill in their own keys locally.
+   - Weather coordinates (latitude/longitude) — works zero-key globally via **Open-Meteo**; if the user is in Taiwan and wants CWA + MOENV AQI/PM2.5, copy `config/api_keys.example.json` to `api_keys.json` in the config directory and let the user fill in their own keys locally.
    - Whether to enable Windows login auto-start (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\LuminaDesk`).
 
-### Step 4 — Automated Self-Verification (Mandatory Before Launch)
-Run the unit test suite and the end-to-end GPU visual verification script:
+### Step 3 — Automated Self-Verification (Mandatory Before Launch in Dev Mode)
+Run the unit test suites and the end-to-end GPU visual verification script:
 ```powershell
-.\.venv\Scripts\python.exe -m pytest tests\test_core.py -v
+.\.venv\Scripts\python.exe -m pytest tests\test_core.py tests\test_windows_install.py -v
 .\.venv\Scripts\python.exe scripts\verify_visual_win.py
 ```
 **Pass criteria**:
-- All tests in `tests/test_core.py` pass (`0` failures).
+- All tests in `tests/test_core.py` and `tests/test_windows_install.py` pass (`0` failures).
 - `verify_visual_win.py` exits `0` and logs:
   - Per-monitor HDR calibration (`SDR=XXXnits (X.XXx)` on HDR monitors, `1.00x` on SDR monitors).
   - `gallery_only` monitors have `hud_rect=[0, 0, 0, 0]`.
   - `%LOCALAPPDATA%\LuminaDesk\cache\verify_zorder.json` confirms `[Z=0] SHELLDLL_DefView` sits **above** all `LuminaDeskHost` (`transparent: true`) windows.
   - Backbuffer screenshots `verify_DISPLAY*.png` are generated cleanly.
 
-### Step 5 — Register Auto-Start (If Approved) & Launch
-```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\install_autostart.ps1
-powershell -ExecutionPolicy Bypass -File .\scripts\start_luminadesk.ps1
-```
-Inform the user that they can double-click or right-click the **LuminaDesk** system tray icon (`Settings...`) at any time to adjust monitors, glass style (`regular` / `clear` / `frosted`), video probability, HDR mode, or taskbar `Acrylic` with instant hot-reload.
-
-### Step 6 — Optional Enhancements
-- **AMD Ryzen Real CPU Temperature (`Tctl`)**: Have the user run ONCE in an **Administrator PowerShell**:
+### Step 4 — Optional Enhancements
+- **AMD Ryzen Real CPU Temperature (`Tctl`)**: Check compatibility first (`powershell -ExecutionPolicy Bypass -File .\scripts\setup_pawnio.ps1 -CheckOnly` — non-admin). Supported on AMD Ryzen Family 17h/19h/1Ah (non-supported CPUs skip download and keep driverless CPU Clock GHz). On supported AMD CPUs, run ONCE in an **Administrator PowerShell** (verifies pinned SHA-256 + Authenticode signature of `PawnIO_setup.exe` v2.2.0 and `PawnIOLib.dll`):
   ```powershell
-  powershell -ExecutionPolicy Bypass -File .\scripts\setup_pawnio.ps1
+  powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\LuminaDesk\app\scripts\setup_pawnio.ps1"
   ```
 - **10-bit HLG / Dolby Vision HDR Video Tonemapping**: Native Windows Media Foundation (`video_win.py`) already plays `.MOV` / `.MP4` with zero external tools. For 10-bit HDR video tonemapping, optionally install FFmpeg in a **non-admin** PowerShell:
   ```powershell
