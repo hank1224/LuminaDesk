@@ -88,6 +88,8 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install_windows.ps1
 雙擊右下角系統匣 LuminaDesk 圖示（或開始功能表 `LuminaDesk Settings`），將「Photo Folder」指向已離線下載完成的 iCloud Photos 資料夾即可（詳細設定圖文見 [docs/platform-windows.md](docs/platform-windows.md#icloud-for-windows-設定圖文教學)）。
 
 #### macOS（Apple Silicon，僅需 Command Line Tools、免裝完整 Xcode）
+- **Release 發行包（推薦一般使用者）**：下載 `LuminaDesk-vX.Y.Z-macos-arm64.dmg`，拖曳 `LuminaDesk.app` 至 `Applications`（若首次開啟遇 Gatekeeper 提示，在終端機執行一次 `xattr -cr /Applications/LuminaDesk.app`）。
+- **原始碼建置**：
 ```bash
 git clone https://github.com/hank1224/LuminaDesk.git
 cd LuminaDesk
@@ -97,6 +99,8 @@ open platforms/macos/build/LuminaDesk.app
 首次啟動時點擊允許「照片」存取即可直讀 iCloud 照片圖庫（也可加 `--demo` 先用內建示範圖體驗）。
 
 #### Linux（Ubuntu 24.04 / 26.04 · GNOME Shell 46–50 Wayland）
+- **Release 發行包（推薦一般使用者）**：下載 `LuminaDesk-vX.Y.Z-linux-gnome.tar.gz`，解壓後執行 `./install.sh && bash ~/.local/share/luminadesk/platforms/linux/scripts/start_linux.sh`（免 `git`，裝完可刪除下載資料夾）。
+- **原始碼安裝**：
 ```bash
 git clone https://github.com/hank1224/LuminaDesk.git
 cd LuminaDesk

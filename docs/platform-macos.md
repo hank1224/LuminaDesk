@@ -30,6 +30,6 @@
 | :--- | :--- |
 | **音樂偵測範圍** | macOS 沒有類似 Windows 的免權限全域媒體介面，目前**僅支援 Apple Music 與 Spotify**（瀏覽器播放的 YouTube Music 等暫無法顯示）。 |
 | **純雲端照片與影片的原檔／流量取捨** | macOS 專屬的 **`iCloud Photos & Media Quality (macOS)`** 設定區提供兩項獨立開關：<br>• **照片品質**：預設視需要下載原檔（顯示 `ORIGINAL` ＋ 完整 HDR／相機資訊）；在意空間或流量可切換為「僅用螢幕快取」（顯示 `CACHED`）。<br>• **影片播放**：預設走 720p 串流（顯示 `STREAM`、色彩穩定省流量）；若追求完整解析度與原生 HDR，可切換為「下載完整原始影片」（顯示 `DL xx%` → `ORIGINAL`，原檔可能達 100–500 MB+，建議搭配 3–10 分鐘長度上限）。 |
-| **重編後的權限重授** | 因為採免付費憑證的本機簽章，每次重新建置 App 後，macOS 會要求在設定裡再點一次 **`Grant Photos Access`** 重新授權。 |
+| **下載 `.dmg` 首次啟動與權限重授** | 因本開源版本採免付費憑證的 ad-hoc 簽章（未經 Apple 公證），從 GitHub Releases 下載 `.dmg` 並拖入 `Applications` 後，首次開啟若遇 macOS Gatekeeper 提示，請在終端機執行一次 `xattr -cr /Applications/LuminaDesk.app` 解除隔離即可。此外若自行重新編譯 App，macOS 會要求在設定裡再點一次 **`Grant Photos Access`** 重新授權。 |
 | **玻璃互動與桌面圖示** | 依 Apple 系統原生行為，桌面玻璃卡在**點擊／按壓**時有光暈回彈（滑鼠單純掃過不會強亮邊框）；另外若桌面圖示剛好擺在左側 HUD 卡片下方會被遮蓋。 |
 | **外接一般 SDR 螢幕** | 預設針對 Apple HDR / XDR 螢幕調校；若搭配 Mac mini 與非 HDR 螢幕且覺得偏亮／發灰，可在設定開啟 **`External non-HDR display fix`**。 |

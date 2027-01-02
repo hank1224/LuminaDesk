@@ -13,7 +13,6 @@
 | **相片來源（iCloud）** | 原生 **PhotoKit**（< 1s 秒開索引），獨立集中於設定視窗 **`iCloud Photos & Media Quality (macOS)`** 卡片：支援選擇照片原檔（`ORIGINAL`）或快取（`CACHED`）、以及影片 720p 串流（`STREAM`）或背景下載完整原檔（`DL %` → `ORIGINAL`，換頁即時取消下載）；預設跳過 > **10 分鐘**長影片。 |
 | **Mac mini / SDR 相容** | Settings 內選配 **`External non-HDR display fix`**（預設關閉）。 |
 | **設定介面** | 全英文原生深色視窗（`--open-settings` 可直接開啟），每個設定旁附藍色 **`?`** 白話說明，預設 **10 分鐘（600s）** 輪播。 |
-
 | **系統與跨 SDK 相容** | 優先支援 **Apple Silicon (`arm64`)**；`Package.swift` 會依本機 macOS SDK（14–27）自動切換編譯旗標（`HAS_MACOS_26_SDK` / `HAS_MACOS_27_SDK`），舊 SDK 編譯自動退回 Metal Glass 與 `wantsExtendedDynamicRangeContent`，不中斷建置。 |
 
 ## 四態品質標示與 macOS 專屬 iCloud 設定
@@ -39,4 +38,9 @@ open platforms/macos/build/LuminaDesk.app
 # （免授權示範模式 / 測試指定影片）
 platforms/macos/build/LuminaDesk.app/Contents/MacOS/LuminaDesk --demo
 platforms/macos/build/LuminaDesk.app/Contents/MacOS/LuminaDesk --demo --test-video /path/to/clip.mov
+
+# 3. 產出 GitHub Release 壓縮 DMG 與 SHA-256（含版本號注入）
+bash platforms/macos/scripts/pack_release_macos.sh --version v1.0.0
 ```
+
+> **下載 Release `.dmg` 首次啟動說明**：因本開源版本採本機／CI ad-hoc 簽章（未含付費 Apple Developer ID 公證），將 `LuminaDesk.app` 拖入 `/Applications` 後若遇 macOS Gatekeeper 隔離提示，執行一次 `xattr -cr /Applications/LuminaDesk.app` 即可正常啟動。

@@ -32,6 +32,12 @@ jobs:
           xcrun --show-sdk-version
           swift --version
 
+      - name: Validate macOS shell scripts syntax
+        run: |
+          bash -n platforms/macos/scripts/build_app.sh
+          bash -n platforms/macos/scripts/pack_release_macos.sh
+          bash -n platforms/macos/scripts/verify_macos.sh
+
       - name: Run Swift unit tests
         working-directory: platforms/macos
         run: swift test

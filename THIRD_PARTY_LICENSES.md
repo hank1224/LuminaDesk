@@ -3,12 +3,12 @@
 LuminaDesk itself is licensed under the [MIT License](LICENSE).  
 This repository also bundles third-party assets that remain governed by their respective licenses:
 
-## 1. PawnIO AMD Family 17h Module (`assets/pawnio/`)
+## 1. PawnIO AMD Ryzen Module (`assets/pawnio/`)
 
 - **Files**: `assets/pawnio/AMDFamily17.bin`
 - **Project**: [PawnIO / PawnIO.Modules](https://github.com/namazso/PawnIO.Modules)
 - **License**: GNU Lesser General Public License v2.1 (LGPL-2.1) — full license text included in [`assets/pawnio/COPYING`](assets/pawnio/COPYING).
-- **Usage**: Optional signed sensor module loaded dynamically via `PawnIOLib.dll` on Windows for AMD Family 17h CPU temperature telemetry.
+- **Usage**: Optional signed sensor module loaded dynamically via `PawnIOLib.dll` on Windows for AMD Ryzen (Family 17h / 19h / 1Ah) CPU temperature telemetry.
 
 ## 2. Bundled Fonts (`assets/fonts/`)
 
