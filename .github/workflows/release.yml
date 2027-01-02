@@ -1,0 +1,265 @@
+name: Release Three-Platform Packages (Windows / macOS / Linux)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version tag (e.g. v1.0.0)"
+        required: true
+        default: "v1.0.0"
+        type: string
+      draft:
+        description: "Create as Draft Release for review before publishing"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    name: Build & Verify Windows ZIP
+    runs-on: windows-latest
+    env:
+      RELEASE_VERSION: ${{ inputs.version || github.ref_name }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install runtime & test dependencies
+        shell: powershell
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt -r requirements-dev.txt
+
+      - name: Run Windows release gate tests
+        shell: powershell
+        run: |
+          python -m pytest tests/test_windows_install.py -v
+          python -m pytest tests/test_core.py -v -k "not test_win32_telemetry_and_cpu_clock and not test_hdr_sdr_white_calibration_and_example_config"
+
+      - name: Package Windows release ZIP
+        shell: powershell
+        run: |
+          $ver = $env:RELEASE_VERSION
+          if ($ver -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.]+)?$') {
+            throw "Invalid release version tag: '$ver' (expected e.g. v1.0.0)"
+          }
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\pack_release_windows.ps1 -Version $ver -OutDir dist
+
+      - name: Upload Windows release artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-windows
+          path: |
+            dist/LuminaDesk-*-windows.zip
+            dist/LuminaDesk-*-windows.zip.sha256
+          if-no-files-found: error
+
+  build-linux:
+    name: Build & Verify Linux Tarball
+    runs-on: ubuntu-latest
+    env:
+      RELEASE_VERSION: ${{ inputs.version || github.ref_name }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Linux runtime & test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            python3-pil \
+            python3-gi \
+            gir1.2-gtk-4.0 \
+            gir1.2-adw-1 \
+            ffmpeg \
+            mpv \
+            libheif1 \
+            playerctl \
+            python3-pytest
+
+      - name: Run Linux release gate tests
+        run: python3 -m pytest tests/test_linux.py -v
+
+      - name: Package Linux release tarball
+        run: |
+          if [[ ! "${RELEASE_VERSION}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.]+)?$ ]]; then
+            echo "ERROR: Invalid release version tag '${RELEASE_VERSION}' (expected e.g. v1.0.0)" >&2
+            exit 1
+          fi
+          bash platforms/linux/scripts/pack_release_linux.sh --version "${RELEASE_VERSION}" --out-dir dist
+
+      - name: Upload Linux release artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-linux
+          path: |
+            dist/LuminaDesk-*-linux-gnome.tar.gz
+            dist/LuminaDesk-*-linux-gnome.tar.gz.sha256
+          if-no-files-found: error
+
+  build-macos:
+    name: Build & Verify macOS ARM64 DMG
+    runs-on: macos-latest
+    env:
+      RELEASE_VERSION: ${{ inputs.version || github.ref_name }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Print macOS toolchain info
+        run: |
+          sw_vers
+          uname -m
+          xcrun --show-sdk-version
+          swift --version
+
+      - name: Run macOS Swift unit tests
+        working-directory: platforms/macos
+        run: swift test
+
+      - name: Package macOS release DMG
+        run: |
+          if [[ ! "${RELEASE_VERSION}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.]+)?$ ]]; then
+            echo "ERROR: Invalid release version tag '${RELEASE_VERSION}' (expected e.g. v1.0.0)" >&2
+            exit 1
+          fi
+          bash platforms/macos/scripts/pack_release_macos.sh --version "${RELEASE_VERSION}" --out-dir dist
+
+      - name: Mount & verify built DMG bundle
+        run: |
+          DMG_FILE="$(ls dist/LuminaDesk-*-macos-*.dmg | head -n1)"
+          MOUNT_PT="$(mktemp -d /tmp/luminadesk-dmg-check.XXXXXX)"
+          cleanup() {
+            hdiutil detach "${MOUNT_PT}" -quiet 2>/dev/null || true
+            rmdir "${MOUNT_PT}" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+          hdiutil attach "${DMG_FILE}" -nobrowse -readonly -mountpoint "${MOUNT_PT}"
+          test -d "${MOUNT_PT}/LuminaDesk.app"
+          test -x "${MOUNT_PT}/LuminaDesk.app/Contents/MacOS/LuminaDesk"
+          test -L "${MOUNT_PT}/Applications"
+          test -f "${MOUNT_PT}/README-First-Launch.txt"
+          PLIST_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "${MOUNT_PT}/LuminaDesk.app/Contents/Info.plist")"
+          EXPECTED_VER="${RELEASE_VERSION#v}"
+          echo "Mounted DMG verified: LuminaDesk.app version=${PLIST_VER} (expected ${EXPECTED_VER})"
+          test "${PLIST_VER}" = "${EXPECTED_VER}"
+
+      - name: Upload macOS release artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-macos
+          path: |
+            dist/LuminaDesk-*-macos-*.dmg
+            dist/LuminaDesk-*-macos-*.dmg.sha256
+          if-no-files-found: error
+
+  publish-release:
+    name: Assemble Checksums & Create GitHub Release
+    needs: [build-windows, build-linux, build-macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      RELEASE_VERSION: ${{ inputs.version || github.ref_name }}
+      IS_DRAFT: ${{ github.event_name == 'workflow_dispatch' && inputs.draft == false && 'false' || 'true' }}
+    steps:
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Verify downloaded artifacts against build SHA-256
+        working-directory: release-assets
+        run: |
+          ls -lh
+          cat *.sha256 | sort -k2 | tee /tmp/verified_sha256.txt
+          sha256sum -c /tmp/verified_sha256.txt
+          rm -f *.sha256 /tmp/verified_sha256.txt
+
+      - name: Generate Release Notes
+        working-directory: release-assets
+        run: |
+          WIN_FILE="$(ls LuminaDesk-*-windows.zip | head -n1)"
+          MAC_FILE="$(ls LuminaDesk-*-macos-*.dmg | head -n1)"
+          LIN_FILE="$(ls LuminaDesk-*-linux-gnome.tar.gz | head -n1)"
+          cat > ../release_notes.md <<EOF
+          ## LuminaDesk ${RELEASE_VERSION}
+
+          將你的 iCloud 高清原彩照片與影片（Display P3 · Apple HDR Gain Map · 10-bit HDR 影片），以零硬裁切 1–6 張拼貼與 Apple Liquid Glass 原生搬上 **Windows 11 / macOS / Linux** 電腦桌面牆。
+
+          ---
+
+          ### 下載與安裝對照表
+
+          | 平台 | 系統需求 | 下載檔案 | 快速安裝方式 |
+          | :--- | :--- | :--- | :--- |
+          | **Windows 11** | 24H2 / 26H2+（Smart App Control 相容） | \`${WIN_FILE}\` | 解壓後雙擊 \`Install-LuminaDesk.cmd\`（裝完可刪除下載資料夾） |
+          | **macOS** | macOS 14+ / 26+（Apple Silicon \`arm64\`） | \`${MAC_FILE}\` | 打開 DMG 拖曳 \`LuminaDesk.app\` 至 \`Applications\` |
+          | **Linux** | GNOME Shell 46–50 Wayland（Ubuntu / Fedora / Arch） | \`${LIN_FILE}\` | 解壓執行 \`./install.sh\`（獨立安裝，裝完可刪除下載資料夾） |
+
+          ---
+
+          ### 各平台首次啟動提醒
+
+          - **Windows 11**：
+            - 全程使用 PSF 官方簽章 Python 3.12（若未安裝會自動透過 \`winget\` 補齊），100% 通過 Smart App Control。
+            - **iCloud 照片前置**：請在 iCloud for Windows 開啟「下載高效率格式照片和影片」（及選配「下載 HDR 影片」），並於檔案總管右鍵 \`Photos\` 資料夾勾選「**永遠保留在此裝置上**」（詳見 [Windows 平台圖文教學](https://github.com/${GITHUB_REPOSITORY}/blob/main/docs/platform-windows.md#icloud-for-windows-設定圖文教學)）。
+          - **macOS（Apple Silicon）**：
+            - 本版本採開源免付費 ad-hoc 簽章（未經 Apple Developer ID 公證）。拖入 \`Applications\` 後首次啟動若遇 Gatekeeper 提示，請於終端機執行一次：
+              \`\`\`bash
+              xattr -cr /Applications/LuminaDesk.app
+              \`\`\`
+            - 啟動後點擊允許「照片」權限即可直讀 iCloud 圖庫（免手動同步資料夾）。
+          - **Linux（Ubuntu / Fedora / Arch · GNOME Wayland）**：
+            \`\`\`bash
+            tar -xzf ${LIN_FILE}
+            cd ${LIN_FILE%.tar.gz}
+            ./install.sh && bash ~/.local/share/luminadesk/platforms/linux/scripts/start_linux.sh
+            \`\`\`
+            - 雙系統唯讀掛載 Windows NTFS iCloud 相片庫時，請先於 Windows 端完成「永遠保留在此裝置上」並等待實心綠勾（詳見 [Linux 雙系統說明](https://github.com/${GITHUB_REPOSITORY}/blob/main/docs/platform-linux.md#雙系統讀取-windows-icloud-ntfs-相片庫必要前置)）。
+
+          ### 完整性驗證
+          GitHub Releases 已為上方每個檔案原生提供內建 **SHA-256** 摘要（頁面資產列表旁可直接檢視與複製，亦可用 \`gh release view ${RELEASE_VERSION} --json assets --jq '.assets[] | "\\(.name)  \\(.digest)"'\` 查詢）。
+          EOF
+
+      - name: Create or update GitHub Release
+        run: |
+          ASSETS=(release-assets/LuminaDesk-*)
+          if gh release view "${RELEASE_VERSION}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            echo "Updating existing release ${RELEASE_VERSION} to target ${GITHUB_SHA}..."
+            gh release edit "${RELEASE_VERSION}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --target "${GITHUB_SHA}" \
+              --title "LuminaDesk ${RELEASE_VERSION}" \
+              --notes-file release_notes.md
+            gh release upload "${RELEASE_VERSION}" "${ASSETS[@]}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --clobber
+            gh release delete-asset "${RELEASE_VERSION}" SHA256SUMS.txt \
+              --repo "${GITHUB_REPOSITORY}" --yes 2>/dev/null || true
+          else
+            DRAFT_FLAG=()
+            if [[ "${IS_DRAFT}" == "true" ]]; then
+              DRAFT_FLAG=(--draft)
+            fi
+            echo "Creating release ${RELEASE_VERSION} (draft=${IS_DRAFT})..."
+            gh release create "${RELEASE_VERSION}" "${ASSETS[@]}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --target "${GITHUB_SHA}" \
+              --title "LuminaDesk ${RELEASE_VERSION}" \
+              --notes-file release_notes.md \
+              "${DRAFT_FLAG[@]}"
+          fi

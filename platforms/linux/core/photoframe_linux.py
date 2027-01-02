@@ -34,6 +34,7 @@ import random
 import re
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -55,7 +56,9 @@ from collage_core import (  # noqa: E402
     DESIGN_H,
     DESIGN_W,
     MAX_COLLAGE_CARDS,
+    WIN_CLOUD_PLACEHOLDER_MASK,
     RotationScheduler,
+    build_library_health,
     compute_dhash,
     compute_layout_geometry,
     compute_spatial_gradient_and_theme,
@@ -66,6 +69,7 @@ from collage_core import (  # noqa: E402
     solve_collage,
 )
 from color_spec import is_hdr_transfer  # noqa: E402
+import collector_linux as col  # noqa: E402
 import video_linux as vlin  # noqa: E402
 
 try:
@@ -737,6 +741,7 @@ class _HeifError(ctypes.Structure):
 
 _LIBHEIF = None
 _LIBHEIF_LOADED = False
+_LIBHEIF_MISSING_WARNED = False
 
 
 def _get_libheif():
@@ -914,21 +919,39 @@ def _decode_heic_libheif(path: Path) -> tuple[Image.Image, Image.Image, Image.Im
 
 def decode_photo_with_hdr(path: Path) -> tuple[Image.Image, Image.Image, Image.Image | None, str]:
     """Return (srgb_img, native_base_img, gainmap_L_or_None, colorspace)."""
+    global _LIBHEIF_MISSING_WARNED
     ext = path.suffix.lower()
     if ext in (".heic", ".heif"):
         try:
             return _decode_heic_libheif(path)
         except Exception as err:
+            if _get_libheif() is None and not _LIBHEIF_MISSING_WARNED:
+                LOG.warning(
+                    "libheif.so.1 not available; Apple HEIC / HDR Gain Map decoding requires "
+                    "libheif1 (Debian/Ubuntu) or libheif (Fedora/Arch). Falling back to SDR decoders "
+                    "or skipping HEIC photos."
+                )
+                _LIBHEIF_MISSING_WARNED = True
             LOG.debug("libheif decode fallback for %s: %s", path.name, err)
             if HAS_PIXBUF and GdkPixbuf is not None:
-                pb = GdkPixbuf.Pixbuf.new_from_file(str(path))
-                if pb is not None:
-                    pb = pb.apply_embedded_orientation()
-                    mode = "RGBA" if pb.get_has_alpha() else "RGB"
-                    img = Image.frombytes(mode, (pb.get_width(), pb.get_height()), pb.get_pixels(), "raw", mode, pb.get_rowstride(), 1).convert("RGB")
-                    return img, img, None, "srgb"
+                try:
+                    pb = GdkPixbuf.Pixbuf.new_from_file(str(path))
+                    if pb is not None:
+                        pb = pb.apply_embedded_orientation()
+                        orig_sz = (pb.get_width(), pb.get_height())
+                        mode = "RGBA" if pb.get_has_alpha() else "RGB"
+                        img = Image.frombytes(
+                            mode, orig_sz, pb.get_pixels(), "raw", mode, pb.get_rowstride(), 1
+                        ).convert("RGB")
+                        img = _cap_image_dim(img)
+                        img.info["orig_size"] = orig_sz
+                        return img, img, None, "srgb"
+                except Exception as pb_err:
+                    LOG.debug("GdkPixbuf HEIC fallback failed for %s: %s", path.name, pb_err)
             if not HAS_PILLOW_HEIF:
-                raise
+                raise RuntimeError(
+                    f"HEIC decoding unavailable for {path.name} (install libheif1 / libheif)"
+                ) from err
 
     with Image.open(path) as im:
         icc = im.info.get("icc_profile")
@@ -1018,10 +1041,30 @@ def compose_hdr_pq_raw(
         return True
 
 
+def is_linux_ntfs_cloud_placeholder(path: Path) -> bool:
+    """Detect Windows Cloud Filter placeholders on Linux ntfs3 via read-only system.ntfs_attrib xattr."""
+    getxattr = getattr(os, "getxattr", None)
+    if getxattr is None:
+        return False
+    try:
+        raw = getxattr(str(path), "system.ntfs_attrib")
+        if len(raw) >= 4:
+            attrs = struct.unpack("<I", raw[:4])[0]
+            return bool(attrs & WIN_CLOUD_PLACEHOLDER_MASK)
+    except OSError:
+        return False
+    return False
+
+
 def is_readable_media(path: Path) -> bool:
     try:
         st = path.stat()
-        return st.st_size >= MIN_FILE_BYTES
+        if st.st_size < MIN_FILE_BYTES:
+            return False
+        if is_linux_ntfs_cloud_placeholder(path):
+            return False
+        with path.open("rb") as f:
+            return len(f.read(16)) >= 12
     except OSError:
         return False
 
@@ -1038,30 +1081,161 @@ class MediaLibrary:
         self.video_bag: list[int] = []
         self.bad_paths: set[str] = set()
         self.source_dir: Path | None = None
+        self.configured_source_dir: Path | None = None
+        self.cloud_placeholder_count: int = 0
+        self.unreadable_paths: set[str] = set()
+        self.heic_count: int = 0
+        self.jpg_count: int = 0
+        self.using_demo_fallback: bool = False
         self.last_scan: float = 0.0
+        self.last_health: dict | None = None
+        self._warned_sig: tuple | None = None
+        self._cache_dir: Path | None = None
 
-    def scan(self, source_dir: Path) -> None:
+    def has_usable_media(self) -> bool:
+        return any(e["path"] not in self.bad_paths for e in self.photos) or any(
+            e["path"] not in self.bad_paths for e in self.videos
+        )
+
+    def _record_runtime_unreadable(self, path_str: str) -> None:
+        if path_str in self.unreadable_paths:
+            return
+        self.unreadable_paths.add(path_str)
+        self.cloud_placeholder_count += 1
+        usable_p = sum(1 for e in self.photos if e["path"] not in self.bad_paths and e["path"] != path_str)
+        usable_v = sum(1 for e in self.videos if e["path"] not in self.bad_paths and e["path"] != path_str)
+        self._emit_health(True, usable_p, usable_v)
+
+    def _emit_health(self, folder_exists: bool, local_photos: int, local_videos: int) -> dict:
+        health = build_library_health(
+            str(self.configured_source_dir or self.source_dir or ""),
+            folder_exists=folder_exists,
+            local_photos=local_photos,
+            local_videos=local_videos,
+            cloud_placeholders=self.cloud_placeholder_count,
+            heic_count=self.heic_count,
+            jpg_count=self.jpg_count,
+            using_demo_fallback=self.using_demo_fallback,
+            platform_hint="linux",
+        )
+        self.last_health = health
+        if self._cache_dir is not None:
+            try:
+                atomic_write(
+                    self._cache_dir / "library_health.json",
+                    json.dumps(health, ensure_ascii=False, indent=2) + "\n",
+                )
+            except OSError:
+                pass
+        warn_sig = (
+            str(self.configured_source_dir or ""),
+            self.cloud_placeholder_count > 0,
+            self.using_demo_fallback,
+            tuple(health["warnings"]),
+        )
+        if health["warnings"] and warn_sig != self._warned_sig:
+            self._warned_sig = warn_sig
+            for w in health["warnings"]:
+                LOG.warning("Library health: %s", w)
+        elif not health["warnings"]:
+            self._warned_sig = None
+        return health
+
+    def scan(
+        self,
+        source_dir: Path,
+        *,
+        fallback_demo_dir: Path | None = None,
+        cache: Path | None = None,
+        clear_bad_paths: bool = False,
+    ) -> dict:
+        src = Path(source_dir)
+        if clear_bad_paths or (self.configured_source_dir is not None and self.configured_source_dir != src):
+            self.bad_paths.clear()
+            self.unreadable_paths.clear()
+        self._cache_dir = Path(cache) if cache is not None else self._cache_dir
+        folder_exists = src.is_dir()
         photos: list[dict] = []
         videos: list[dict] = []
-        for dirpath, _dirnames, filenames in os.walk(source_dir):
-            for fname in filenames:
-                if fname.startswith(".") or fname.startswith("._"):
-                    continue
-                ext = Path(fname).suffix.lower()
-                full = os.path.join(dirpath, fname)
-                if full in self.bad_paths:
-                    continue
-                if ext in IMAGE_EXTS:
-                    photos.append(dict(path=full, kind="photo", name=fname))
-                elif ext in VIDEO_EXTS:
-                    videos.append(dict(path=full, kind="video", name=fname))
+        cloud_n = len(self.unreadable_paths)
+        heic_n = 0
+        jpg_n = 0
+
+        if folder_exists:
+            getxattr = getattr(os, "getxattr", None)
+            xattr_mode: str = "probe" if getxattr is not None else "off"
+            for dirpath, _dirnames, filenames in os.walk(src):
+                for fname in filenames:
+                    if fname.startswith(".") or fname.startswith("._"):
+                        continue
+                    ext = Path(fname).suffix.lower()
+                    if ext not in IMAGE_EXTS and ext not in VIDEO_EXTS:
+                        continue
+                    full = os.path.join(dirpath, fname)
+                    if full in self.bad_paths:
+                        continue
+                    if xattr_mode != "off" and getxattr is not None:
+                        try:
+                            raw_attr = getxattr(full, "system.ntfs_attrib")
+                            xattr_mode = "on"
+                            if len(raw_attr) >= 4 and (struct.unpack("<I", raw_attr[:4])[0] & WIN_CLOUD_PLACEHOLDER_MASK):
+                                cloud_n += 1
+                                continue
+                        except OSError:
+                            if xattr_mode == "probe":
+                                xattr_mode = "off"
+                    if ext in IMAGE_EXTS:
+                        photos.append(dict(path=full, kind="photo", name=fname))
+                        if ext in (".heic", ".heif"):
+                            heic_n += 1
+                        elif ext in (".jpg", ".jpeg"):
+                            jpg_n += 1
+                    elif ext in VIDEO_EXTS:
+                        videos.append(dict(path=full, kind="video", name=fname))
+
+        local_photo_n = len(photos)
+        local_video_n = len(videos)
+        using_fallback = False
+        effective_dir = src
+
+        if (
+            local_photo_n == 0
+            and local_video_n == 0
+            and fallback_demo_dir is not None
+            and Path(fallback_demo_dir).is_dir()
+        ):
+            fb = Path(fallback_demo_dir).resolve()
+            if not folder_exists or fb != src.resolve():
+                for dirpath, _dirnames, filenames in os.walk(fb):
+                    for fname in filenames:
+                        if fname.startswith(".") or fname.startswith("._"):
+                            continue
+                        ext = Path(fname).suffix.lower()
+                        full = os.path.join(dirpath, fname)
+                        if ext in IMAGE_EXTS:
+                            photos.append(dict(path=full, kind="photo", name=fname))
+                        elif ext in VIDEO_EXTS:
+                            videos.append(dict(path=full, kind="video", name=fname))
+                if photos or videos:
+                    effective_dir = fb
+                    using_fallback = True
+
         self.photos = photos
         self.videos = videos
-        self.source_dir = source_dir
+        self.source_dir = effective_dir
+        self.configured_source_dir = src
+        self.cloud_placeholder_count = cloud_n
+        self.heic_count = heic_n
+        self.jpg_count = jpg_n
+        self.using_demo_fallback = using_fallback
         self.last_scan = time.monotonic()
         self._refill_photos()
         self._refill_videos()
-        LOG.info("Indexed %d photos + %d videos from %s", len(photos), len(videos), source_dir)
+        LOG.info(
+            "Indexed %d local photos (%d HEIC) + %d videos from %s (cloud_placeholders=%d fallback=%s)",
+            local_photo_n, heic_n, local_video_n, src, cloud_n, using_fallback,
+        )
+        return self._emit_health(folder_exists, local_photo_n, local_video_n)
 
     def _refill_photos(self) -> None:
         self.photo_bag = list(range(len(self.photos)))
@@ -1081,6 +1255,7 @@ class MediaLibrary:
             path = Path(entry["path"])
             if entry["path"] in self.bad_paths or not is_readable_media(path):
                 self.bad_paths.add(entry["path"])
+                self._record_runtime_unreadable(entry["path"])
                 continue
             try:
                 vinfo = vlin.probe_video_info(path)
@@ -1136,6 +1311,8 @@ class MediaLibrary:
             entry, item, err_kind = _decode_one(entry)
             if err_kind in ("unreadable", "bad"):
                 self.bad_paths.add(entry["path"])
+                if err_kind == "unreadable":
+                    self._record_runtime_unreadable(entry["path"])
                 continue
             if item is None:
                 continue
@@ -1423,6 +1600,12 @@ def prepare_next_frame(
             ))
 
     if not combined:
+        has_heic = any(Path(e["path"]).suffix.lower() in (".heic", ".heif") for e in lib.photos)
+        if has_heic and _get_libheif() is None:
+            raise RuntimeError(
+                "No readable photos or videos found (HEIC photos were skipped because libheif.so.1 is missing; "
+                "install libheif1 on Debian/Ubuntu or libheif on Fedora/Arch)"
+            )
         raise RuntimeError("No readable photos or videos found in source directory")
 
     if len(combined) > 1:
@@ -1613,11 +1796,12 @@ def _read_paused_monitors(cache: Path, manual_paused: bool) -> set[str]:
 # Main Multi-Monitor Daemon Loop
 # ---------------------------------------------------------------------------
 
-def run_daemon(root: Path, cache: Path, once: bool = False) -> None:
+def run_daemon(root: Path, cache: Path, once: bool = False, config_dir: Path | None = None) -> None:
     cache.mkdir(mode=0o700, parents=True, exist_ok=True)
     ctrl_dir = cache / "ctrl"
     ctrl_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    settings_path = root / "config" / "settings.json"
+    cfg_dir = col.resolve_config_dir(root, config_dir)
+    settings_path = cfg_dir / "settings.json"
     geocoder = ReverseGeocoder(cache / "geocode_cache.json")
     lib = MediaLibrary()
     player = vlin.LinuxVideoPlayer()
@@ -1849,19 +2033,27 @@ def run_daemon(root: Path, cache: Path, once: bool = False) -> None:
                 continue
 
             src = resolve_source_dir(pf_cfg, root=root)
+            demo_dir = (root / "assets" / "demo" / "photos").resolve()
             if src is None:
-                LOG.warning("Source directory unavailable; retrying in 5s")
                 if once:
+                    LOG.warning("Source directory unavailable")
                     raise RuntimeError("Source directory unavailable")
-                time.sleep(5.0)
-                prev_tick = time.monotonic()
-                continue
+                src = demo_dir
 
-            if lib.source_dir != src or (time.monotonic() - lib.last_scan) > 1800 or (not lib.photos and not lib.videos):
-                lib.scan(src)
+            now = time.monotonic()
+            rescan_interval = 120.0 if (lib.cloud_placeholder_count > 0 or lib.using_demo_fallback) else 1800.0
+            periodic_recovery = (now - lib.last_scan) > rescan_interval
+            if lib.configured_source_dir != src or periodic_recovery or not lib.has_usable_media():
+                was_fallback = lib.using_demo_fallback
+                lib.scan(src, fallback_demo_dir=demo_dir, cache=cache, clear_bad_paths=periodic_recovery)
+                if was_fallback and not lib.using_demo_fallback:
+                    for pf_inst in prefetchers.values():
+                        pf_inst.invalidate()
+                    for m in monitors:
+                        if modes.get(m["connector"]) != "off":
+                            scheduler.trigger_now(m["connector"])
 
             interval = max(15.0, float(pf_cfg.get("interval_seconds", 600)))
-            now = time.monotonic()
             dt_sec = max(0.0, now - prev_tick)
             prev_tick = now
 
@@ -2031,6 +2223,7 @@ def run_daemon(root: Path, cache: Path, once: bool = False) -> None:
 def main() -> int:
     p = argparse.ArgumentParser(description="LuminaDesk Linux Multi-Monitor Gallery Engine")
     p.add_argument("--root", type=Path, default=ROOT)
+    p.add_argument("--config-dir", type=Path, default=None)
     p.add_argument("--cache", type=Path, default=default_cache_dir())
     group = p.add_mutually_exclusive_group()
     group.add_argument("--once", action="store_true", help="Generate frames for active monitors and exit")
@@ -2047,7 +2240,7 @@ def main() -> int:
             return send_control(args.cache, "toggle_mute")
         if args.reload:
             return send_control(args.cache, "reload")
-        run_daemon(args.root.resolve(), args.cache, once=args.once)
+        run_daemon(args.root.resolve(), args.cache, once=args.once, config_dir=args.config_dir)
         return 0
     except Exception as err:
         LOG.error("%s", err)

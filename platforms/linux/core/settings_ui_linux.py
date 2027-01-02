@@ -132,15 +132,20 @@ def build_updated_settings(
     return new_s
 
 
-def open_settings_window(root_dir: Path = ROOT, auto_close_ms: int = 0) -> int:
+def open_settings_window(
+    root_dir: Path = ROOT,
+    auto_close_ms: int = 0,
+    config_dir: Path | None = None,
+) -> int:
     import gi
     gi.require_version("Gtk", "4.0")
     gi.require_version("Adw", "1")
     from gi.repository import Adw, Gio, GLib, Gtk
 
-    settings_path = root_dir / "config" / "settings.json"
+    cfg_dir = col.resolve_config_dir(root_dir, config_dir)
+    settings_path = cfg_dir / "settings.json"
     cache = pf.default_cache_dir()
-    settings = col.load_settings(root_dir)
+    settings = col.load_settings(root_dir, config_dir=cfg_dir)
     monitors = pf.query_all_monitors()
     mon_modes = resolve_monitor_modes(settings, monitors)
 
@@ -277,6 +282,22 @@ def open_settings_window(root_dir: Path = ROOT, auto_close_ms: int = 0) -> int:
                 subtitle=f"UUID {pf_cfg['disk_uuid']} → {pf_cfg.get('relative_dir', '')} (leave Photo Folder empty to auto-mount RO)",
             )
             grp_gal.add(ntfs_row)
+
+        cached_health = col.read_json(cache / "library_health.json")
+        if isinstance(cached_health, dict) and cached_health.get("summary"):
+            sev = str(cached_health.get("severity") or "ok")
+            h_title = (
+                "Library Warning (iCloud / Offline Sync)"
+                if sev == "warning"
+                else ("Library Hint" if sev == "info" else "Library Status")
+            )
+            health_row = Adw.ActionRow(
+                title=h_title,
+                subtitle=str(cached_health["summary"]),
+            )
+            if sev == "warning":
+                health_row.add_css_class("warning")
+            grp_gal.add(health_row)
 
         inc_vid_row = Adw.SwitchRow(
             title="Embed live video card inside collage",
@@ -507,9 +528,14 @@ def open_settings_window(root_dir: Path = ROOT, auto_close_ms: int = 0) -> int:
 def main() -> int:
     p = argparse.ArgumentParser(description="LuminaDesk Linux GTK4/Libadwaita Settings UI")
     p.add_argument("--root", type=Path, default=ROOT)
+    p.add_argument("--config-dir", type=Path, default=None)
     p.add_argument("--auto-close-ms", type=int, default=0)
     args = p.parse_args()
-    return open_settings_window(args.root.resolve(), auto_close_ms=args.auto_close_ms)
+    return open_settings_window(
+        args.root.resolve(),
+        auto_close_ms=args.auto_close_ms,
+        config_dir=args.config_dir,
+    )
 
 
 if __name__ == "__main__":

@@ -19,7 +19,7 @@
 | **背景 / Glass / HUD 輸出** | 全部在線性光計算後乘上 `sdr_white_scale`，使混搭 HDR + SDR 雙螢幕白點亮度一致 | 直接輸出 `[0..1]` sRGB |
 
 ### 跨平台參考對齊
-- **macOS (`CAMetalLayer`, `rgba16Float`, `extendedLinearDisplayP3`)**：數值 `1.0` 原生即對應系統 SDR 參考白，無須乘 `sdr_white_nits / 80`，直接使用 `NSScreen.maximumExtendedDynamicRangeColorComponentValue` 作為 `headroom`。
+- **macOS (`CAMetalLayer`, `rgba16Float`, `extendedLinearDisplayP3`)**：數值 `1.0` 原生即對應系統 SDR 參考白，無須乘 `sdr_white_nits / 80`，直接使用 `NSScreen.maximumExtendedDynamicRangeColorComponentValue` 作為 `headroom`。此外，原生卡片層（`NSImageView` / `AVPlayerLayer`）必須遵守逐螢幕 `DynamicRangePolicy`：在 SDR 螢幕（`!displayHDRActive`）、啟用 `sdr_compatibility_mode`、或播放 iCloud 720p 串流代理影片時一律設為 `.standard`（依 `CALayer.h`，非 `.standard` 會關閉系統 SDR tone mapping）；僅 HDR 螢幕上的完整原檔照片與完整原檔影片使用 `.high`（單卡）或 `.constrainedHigh`（多卡並存）。
 - **Linux (Wayland `wp_color_management_v1`)**：依 compositor 回報之參考白亮度對齊；非 HDR compositor 走 SDR `sRGB` 管線。
 
 ---

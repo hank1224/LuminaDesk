@@ -11,11 +11,13 @@ Features:
 """
 from __future__ import annotations
 
+import argparse
 import ctypes
 import json
 import os
 from pathlib import Path
 import sys
+import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 import winreg
@@ -116,15 +118,24 @@ COUNT_PRESETS = {
 }
 
 
-def open_settings_window(root_dir: Path = ROOT, auto_close_ms: int = 0) -> None:
+def open_settings_window(
+    root_dir: Path = ROOT,
+    auto_close_ms: int = 0,
+    config_dir: Path | None = None,
+    cache_dir: Path | None = None,
+) -> None:
     try:
         ctypes.WinDLL("user32").SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
     except Exception:
         pass
 
-    settings_path = root_dir / "config" / "settings.json"
-    cache = col.default_cache_dir()
-    settings = col.read_json(settings_path) or {}
+    cfg_dir = col.resolve_config_dir(root_dir, config_dir)
+    settings_path = cfg_dir / "settings.json"
+    cache = col.resolve_cache_dir(root_dir, cache_dir)
+    try:
+        settings = col.load_settings(root_dir, cfg_dir)
+    except ValueError:
+        settings = {}
     monitors = pf.query_all_monitors()
     mon_modes = pf.resolve_monitor_modes(settings, monitors)
 
@@ -283,12 +294,79 @@ def open_settings_window(root_dir: Path = ROOT, auto_close_ms: int = 0) -> None:
     src_var = tk.StringVar(value=str(pf_cfg.get("source_dir") or ""))
     ttk.Entry(r_dir, textvariable=src_var).pack(side="left", fill="x", expand=True, padx=(0, 6))
 
+    health_var = tk.StringVar(value="Checking photo folder...")
+    health_lbl = tk.Label(
+        c_gal,
+        textvariable=health_var,
+        bg=CARD,
+        fg=MUTED,
+        font=("Segoe UI", 9),
+        anchor="w",
+        justify="left",
+        wraplength=int(round(620 * dpi_scale)),
+    )
+    health_lbl.pack(fill="x", pady=(1, 4))
+
+    health_seq = [0]
+
+    def _apply_health_view(seq_id: int, health: dict) -> None:
+        if seq_id != health_seq[0]:
+            return
+        sev = str(health.get("severity") or "ok")
+        summary = str(health.get("summary") or "")
+        color = WARN if sev == "warning" else (ACCENT if sev == "info" else SUCCESS)
+        try:
+            health_lbl.configure(fg=color)
+            health_var.set(summary)
+        except tk.TclError:
+            pass
+
+    def refresh_folder_health(use_cache: bool = False) -> None:
+        health_seq[0] += 1
+        seq_id = health_seq[0]
+        raw_p = src_var.get().strip() or "assets/demo/photos"
+        resolved = Path(raw_p)
+        if not resolved.is_absolute():
+            resolved = (root_dir / resolved).resolve()
+
+        if use_cache:
+            cached_h = col.read_json(cache / "library_health.json")
+            if isinstance(cached_h, dict) and str(cached_h.get("source_dir") or "").lower() == str(resolved).lower():
+                _apply_health_view(seq_id, cached_h)
+                return
+
+        health_lbl.configure(fg=MUTED)
+        health_var.set("Checking photo folder...")
+
+        def _worker():
+            h = pf.inspect_library_folder(resolved)
+            try:
+                win.after(0, lambda: _apply_health_view(seq_id, h))
+            except Exception:
+                pass
+
+        threading.Thread(target=_worker, daemon=True, name="luminadesk-health-probe").start()
+
     def browse_dir():
-        d = filedialog.askdirectory(initialdir=src_var.get() or str(Path.home()), title="Select Photo Folder")
+        cur = src_var.get().strip()
+        init_dir = cur if (cur and Path(cur).is_dir() and cur.replace("\\", "/") != "assets/demo/photos") else ""
+        if not init_dir:
+            for cand in (
+                Path.home() / "Pictures" / "iCloud Photos" / "Photos",
+                Path("D:/Pictures/iCloud Photos/Photos"),
+                Path("D:/Photos/iCloud Photos/Photos"),
+                Path.home() / "Pictures",
+            ):
+                if cand.is_dir():
+                    init_dir = str(cand)
+                    break
+        d = filedialog.askdirectory(initialdir=init_dir or str(Path.home()), title="Select Photo Folder")
         if d:
             src_var.set(d)
+            refresh_folder_health(use_cache=False)
 
     ttk.Button(r_dir, text="Browse...", style="Dark.TButton", command=browse_dir).pack(side="right")
+    refresh_folder_health(use_cache=True)
 
     r_vid_chk = ttk.Frame(c_gal, style="Card.TFrame")
     r_vid_chk.pack(fill="x", pady=(6, 2))
@@ -496,6 +574,7 @@ def open_settings_window(root_dir: Path = ROOT, auto_close_ms: int = 0) -> None:
         # Trigger live hot-reload in running LuminaDesk!
         pf.send_control(cache, "reload")
         col.atomic_write(cache / "reload.req", f"{os.getpid()}\n")
+        refresh_folder_health(use_cache=False)
         status_lbl.configure(fg=SUCCESS)
         status_var.set("Saved and hot-reloaded into LuminaDesk.")
         if close_after:
@@ -512,4 +591,9 @@ def open_settings_window(root_dir: Path = ROOT, auto_close_ms: int = 0) -> None:
 
 
 if __name__ == "__main__":
-    open_settings_window(ROOT)
+    p = argparse.ArgumentParser(description="LuminaDesk Settings UI")
+    p.add_argument("--root", type=Path, default=ROOT)
+    p.add_argument("--config-dir", type=Path, default=None)
+    p.add_argument("--cache", type=Path, default=None)
+    args = p.parse_args()
+    open_settings_window(args.root.resolve(), config_dir=args.config_dir, cache_dir=args.cache)

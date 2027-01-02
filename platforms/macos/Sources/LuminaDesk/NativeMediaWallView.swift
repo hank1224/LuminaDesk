@@ -38,17 +38,57 @@ final class NativeCardView: NSView {
     private var isHoveredCard = false
     private var totalCardsInFrame: Int = 1
     private var sdrOnly: Bool = false
+    private var displayHDRActive: Bool = false
+    private var isOriginalQuality: Bool = true
 
+    private func currentDynamicRangeLevel() -> DynamicRangePolicy.Level {
+        return DynamicRangePolicy.level(
+            sdrCompatibilityMode: sdrOnly,
+            displayHDRActive: displayHDRActive,
+            totalCards: totalCardsInFrame,
+            isVideo: isVideo,
+            isOriginalQuality: isOriginalQuality
+        )
+    }
+
+    var currentLayerDynamicRangeName: String {
+        switch currentDynamicRangeLevel() {
+        case .standard: return "standard"
+        case .constrainedHigh: return "constrainedHigh"
+        case .high: return "high"
+        }
+    }
+
+    #if HAS_MACOS_26_SDK
     @available(macOS 26.0, *)
     private func preferredLayerDynamicRange() -> CALayer.DynamicRange {
-        if sdrOnly { return .standard }
-        return (totalCardsInFrame > 1) ? .constrainedHigh : .high
+        switch currentDynamicRangeLevel() {
+        case .standard: return .standard
+        case .constrainedHigh: return .constrainedHigh
+        case .high: return .high
+        }
     }
+    #endif
 
     @available(macOS 14.0, *)
     private func preferredNSImageDynamicRange() -> NSImage.DynamicRange {
-        if sdrOnly { return .standard }
-        return (totalCardsInFrame > 1) ? .constrainedHigh : .high
+        switch currentDynamicRangeLevel() {
+        case .standard: return .standard
+        case .constrainedHigh: return .constrainedHigh
+        case .high: return .high
+        }
+    }
+
+    private func applyLayerDynamicRange(to layer: AVPlayerLayer) {
+        #if HAS_MACOS_26_SDK
+        if #available(macOS 26.0, *) {
+            layer.preferredDynamicRange = preferredLayerDynamicRange()
+            return
+        }
+        #endif
+        if #available(macOS 14.0, *) {
+            layer.wantsExtendedDynamicRangeContent = (currentDynamicRangeLevel() != .standard)
+        }
     }
 
     var hasActivePlayer: Bool {
@@ -65,6 +105,7 @@ final class NativeCardView: NSView {
         cornerRadius: CGFloat,
         accentColor: NSColor,
         sdrCompatibilityMode: Bool,
+        displayHDRActive: Bool,
         muted: Bool,
         allowVideoPlayback: Bool = true,
         totalCards: Int = 1
@@ -78,6 +119,8 @@ final class NativeCardView: NSView {
         self.accentColor = accentColor
         self.totalCardsInFrame = max(1, totalCards)
         self.sdrOnly = sdrCompatibilityMode
+        self.displayHDRActive = displayHDRActive
+        self.isOriginalQuality = (item.mediaQuality == "original")
         super.init(frame: frame)
 
         wantsLayer = true
@@ -110,9 +153,21 @@ final class NativeCardView: NSView {
 
         if isVideo && allowVideoPlayback {
             if let existingItem = item.videoPlayerItem {
-                attachPlayerItem(existingItem, isLocal: item.isLocalAsset, sdrCompatibilityMode: sdrCompatibilityMode, muted: muted)
+                attachPlayerItem(
+                    existingItem,
+                    isLocal: item.isLocalAsset,
+                    isOriginalQuality: isOriginalQuality,
+                    sdrCompatibilityMode: sdrCompatibilityMode,
+                    muted: muted
+                )
             } else if let asset = item.videoAsset {
-                attachPlayerItem(AVPlayerItem(asset: asset), isLocal: item.isLocalAsset, sdrCompatibilityMode: sdrCompatibilityMode, muted: muted)
+                attachPlayerItem(
+                    AVPlayerItem(asset: asset),
+                    isLocal: item.isLocalAsset,
+                    isOriginalQuality: isOriginalQuality,
+                    sdrCompatibilityMode: sdrCompatibilityMode,
+                    muted: muted
+                )
             }
         }
     }
@@ -133,9 +188,16 @@ final class NativeCardView: NSView {
         return nil // Clicks handled by DesktopInteractionPanel
     }
 
-    func attachPlayerItem(_ templateItem: AVPlayerItem, isLocal: Bool, sdrCompatibilityMode: Bool, muted: Bool) {
+    func attachPlayerItem(
+        _ templateItem: AVPlayerItem,
+        isLocal: Bool,
+        isOriginalQuality: Bool,
+        sdrCompatibilityMode: Bool,
+        muted: Bool
+    ) {
         teardown()
         streamHasEnded = false
+        self.isOriginalQuality = isOriginalQuality
         templateItem.preferredForwardBufferDuration = 4.0
         let effectiveMuted = isBoomerang ? true : muted
 
@@ -199,19 +261,21 @@ final class NativeCardView: NSView {
         pl.videoGravity = .resizeAspectFill
         pl.cornerRadius = cornerRad
         pl.masksToBounds = true
-        if #available(macOS 26.0, *) {
-            // Use .constrainedHigh when co-existing with sibling HDR photos so WindowServer
-            // doesn't starve the other card's EDR headroom (Apple CALayer.h recommendation).
-            pl.preferredDynamicRange = preferredLayerDynamicRange()
-        }
+        applyLayerDynamicRange(to: pl)
         return pl
     }
 
     private func detachPlayerLayerIfPresent() {
         guard let pl = playerLayer else { return }
+        #if HAS_MACOS_26_SDK
         if #available(macOS 26.0, *) {
             pl.preferredDynamicRange = .standard
         }
+        #else
+        if #available(macOS 14.0, *) {
+            pl.wantsExtendedDynamicRangeContent = false
+        }
+        #endif
         pl.isHidden = true
         pl.player = nil
         pl.removeFromSuperlayer()
@@ -271,6 +335,7 @@ final class NativeCardView: NSView {
     func upgradePhotoImage(_ cgImage: CGImage, sdrCompatibilityMode: Bool) {
         guard !isVideo else { return }
         self.sdrOnly = sdrCompatibilityMode
+        self.isOriginalQuality = true
         if #available(macOS 14.0, *) {
             imageView.preferredImageDynamicRange = preferredNSImageDynamicRange()
         }
@@ -279,11 +344,21 @@ final class NativeCardView: NSView {
 
     func setSDRCompatibilityMode(_ sdrOnly: Bool) {
         self.sdrOnly = sdrOnly
+        refreshDynamicRange()
+    }
+
+    func setDisplayHDRActive(_ active: Bool) {
+        guard self.displayHDRActive != active else { return }
+        self.displayHDRActive = active
+        refreshDynamicRange()
+    }
+
+    private func refreshDynamicRange() {
         if #available(macOS 14.0, *) {
             imageView.preferredImageDynamicRange = preferredNSImageDynamicRange()
         }
-        if #available(macOS 26.0, *) {
-            playerLayer?.preferredDynamicRange = preferredLayerDynamicRange()
+        if let pl = playerLayer {
+            applyLayerDynamicRange(to: pl)
         }
     }
 
@@ -372,6 +447,7 @@ public final class NativeMediaWallView: NSView {
     private var retiringCards: [NativeCardView] = []
     private var currentAccent: NSColor = .systemPink
     private var sdrCompatibilityMode = false
+    private var displayHDRActive = false
 
     public var hasActiveVideoPlayer: Bool {
         return activeCards.contains { $0.hasActivePlayer }
@@ -402,6 +478,7 @@ public final class NativeMediaWallView: NSView {
         backingScale: CGFloat,
         accentHex: String,
         sdrCompatibilityMode: Bool,
+        displayHDRActive: Bool,
         muted: Bool,
         crossfadeMs: Int,
         immediate: Bool,
@@ -409,6 +486,7 @@ public final class NativeMediaWallView: NSView {
         allowVideoPlayback: Bool = true
     ) {
         self.sdrCompatibilityMode = sdrCompatibilityMode
+        self.displayHDRActive = displayHDRActive
         let rgb = ColorMath.hexToRGB(accentHex)
         let accent = NSColor(srgbRed: rgb.r / 255.0, green: rgb.g / 255.0, blue: rgb.b / 255.0, alpha: 1.0)
         self.currentAccent = accent
@@ -433,6 +511,7 @@ public final class NativeMediaWallView: NSView {
                 cornerRadius: 20.0,
                 accentColor: accent,
                 sdrCompatibilityMode: sdrCompatibilityMode,
+                displayHDRActive: displayHDRActive,
                 muted: muted,
                 allowVideoPlayback: allowVideoPlayback,
                 totalCards: items.count
@@ -481,10 +560,25 @@ public final class NativeMediaWallView: NSView {
         }
     }
 
-    public func attachStreamingVideo(itemID: String, playerItem: AVPlayerItem, isLocal: Bool, muted: Bool) {
+    @discardableResult
+    public func attachStreamingVideo(
+        itemID: String,
+        playerItem: AVPlayerItem,
+        isLocal: Bool,
+        isOriginalQuality: Bool,
+        muted: Bool
+    ) -> String? {
         if let card = activeCards.first(where: { $0.itemID == itemID && $0.isVideo }) {
-            card.attachPlayerItem(playerItem, isLocal: isLocal, sdrCompatibilityMode: sdrCompatibilityMode, muted: muted)
+            card.attachPlayerItem(
+                playerItem,
+                isLocal: isLocal,
+                isOriginalQuality: isOriginalQuality,
+                sdrCompatibilityMode: sdrCompatibilityMode,
+                muted: muted
+            )
+            return card.currentLayerDynamicRangeName
         }
+        return nil
     }
 
     public func replayEndedStream(muted: Bool) -> Bool {
@@ -511,6 +605,11 @@ public final class NativeMediaWallView: NSView {
     public func setSDRCompatibilityMode(_ sdrOnly: Bool) {
         sdrCompatibilityMode = sdrOnly
         for c in activeCards { c.setSDRCompatibilityMode(sdrOnly) }
+    }
+
+    public func setDisplayHDRActive(_ active: Bool) {
+        displayHDRActive = active
+        for c in activeCards { c.setDisplayHDRActive(active) }
     }
 
     public func setMuted(_ muted: Bool) {

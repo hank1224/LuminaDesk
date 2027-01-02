@@ -471,14 +471,40 @@ public final class HudCanvasRenderer: @unchecked Sendable {
                 hasGainMap: item.hasGainMap
             )
             var rx: CGFloat = 452
+            var hasRightBadge = false
             if showHDR {
                 let hw = drawTextRight("HDR", rightX: rx, baselineY: 740, size: 11, family: "Metropolis", hex: theme.accent, maxW: 42, bold: true)
                 rx -= hw
+                hasRightBadge = true
+            }
+            if let qBadge = MediaQualityBadgePolicy.badge(
+                kind: item.kind,
+                mediaQuality: item.mediaQuality,
+                downloadProgress: item.downloadProgress
+            ) {
+                if hasRightBadge {
+                    let sw = drawTextRight(" · ", rightX: rx, baselineY: 740, size: 11, family: "Carlito", hex: theme.muted, maxW: 20, alpha: 0.72)
+                    rx -= sw
+                }
+                let qw = drawTextRight(
+                    qBadge.text,
+                    rightX: rx,
+                    baselineY: 740,
+                    size: 10.5,
+                    family: "Metropolis",
+                    hex: qBadge.accent ? theme.accent : theme.muted,
+                    maxW: 78,
+                    bold: true,
+                    alpha: qBadge.accent ? 1.0 : 0.90
+                )
+                rx -= qw
+                hasRightBadge = true
             }
             let metaTags = [item.megapixels, item.format].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
             if !metaTags.isEmpty {
-                let pref = showHDR ? "\(metaTags) · " : metaTags
-                drawTextRight(pref, rightX: rx, baselineY: 740, size: 11, family: "Carlito", hex: theme.muted, maxW: 210, alpha: 0.88)
+                let pref = hasRightBadge ? "\(metaTags) · " : metaTags
+                let maxMetaW = max(72, rx - 156)
+                drawTextRight(pref, rightX: rx, baselineY: 740, size: 11, family: "Carlito", hex: theme.muted, maxW: maxMetaW, alpha: 0.88)
             }
 
             let ageStr = relativeAge(item.takenTs)

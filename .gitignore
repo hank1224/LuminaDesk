@@ -21,7 +21,8 @@ cache/
 verify_*.png
 verify_*.json
 
-# macOS SwiftPM build outputs
+# Release / build artifacts
+dist/
 platforms/macos/.build/
 platforms/macos/build/
 

@@ -71,20 +71,25 @@ LuminaDesk 就是為了解決這三件事而生：**不強迫你挑選「夠好�
 > **請幫我安裝並設定 `https://github.com/hank1224/LuminaDesk`，依照 [`AGENTS.md`](AGENTS.md)**  
 > **判斷我的作業系統（Windows 11、macOS 或 Linux），完成環境建置、相片來源綁定與驗證後啟動。**
 
+> [!IMPORTANT]
+> **Windows / Linux 前置條件**：本軟體的最佳體驗環境為 **iCloud 相片庫已全數離線下載至本機**（開啟高效率格式＋「永遠保留在此裝置上」）。詳細圖文設定請見 [Windows 平台說明](docs/platform-windows.md#icloud-for-windows-設定圖文教學) 與 [Linux 雙系統說明](docs/platform-linux.md#雙系統讀取-windows-icloud-ntfs-相片庫必要前置)；macOS 透過系統 PhotoKit 原生直讀，無須此步驟。
+
 <details>
 <summary>🔧 想自己手動安裝？（展開查看 Windows 11 / macOS / Linux 快速指令）</summary>
 
 #### Windows 11
+- **Release 發行包（推薦一般使用者）**：前往 [GitHub Releases](https://github.com/hank1224/LuminaDesk/releases) 下載 `LuminaDesk-vX.Y.Z-windows.zip` 解壓後，雙擊 **`Install-LuminaDesk.cmd`**（自動檢查／安裝官方簽章 Python 3.12 並獨立安裝至 `%LOCALAPPDATA%\LuminaDesk\app`，完成後可安全刪除下載資料夾）。
+- **原始碼安裝**：
 ```powershell
 git clone https://github.com/hank1224/LuminaDesk.git
 cd LuminaDesk
-py -3.12 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-powershell -ExecutionPolicy Bypass -File .\scripts\start_luminadesk.ps1
+powershell -ExecutionPolicy Bypass -File .\scripts\install_windows.ps1
 ```
-雙擊右下角系統匣 LuminaDesk 圖示，將「相片資料夾」指向你的 iCloud Photos 資料夾即可（**重要前置**：在 iCloud for Windows 中請右鍵 Photos 資料夾 → 勾選「**永遠保留在此裝置上**」，避免只剩雲端佔位連結無法讀取）。
+雙擊右下角系統匣 LuminaDesk 圖示（或開始功能表 `LuminaDesk Settings`），將「Photo Folder」指向已離線下載完成的 iCloud Photos 資料夾即可（詳細設定圖文見 [docs/platform-windows.md](docs/platform-windows.md#icloud-for-windows-設定圖文教學)）。
 
 #### macOS（Apple Silicon，僅需 Command Line Tools、免裝完整 Xcode）
+- **Release 發行包（推薦一般使用者）**：前往 [GitHub Releases](https://github.com/hank1224/LuminaDesk/releases) 下載 `LuminaDesk-vX.Y.Z-macos-arm64.dmg`，拖曳 `LuminaDesk.app` 至 `Applications`（若首次開啟遇 Gatekeeper 提示，在終端機執行一次 `xattr -cr /Applications/LuminaDesk.app`）。
+- **原始碼建置**：
 ```bash
 git clone https://github.com/hank1224/LuminaDesk.git
 cd LuminaDesk
@@ -94,13 +99,15 @@ open platforms/macos/build/LuminaDesk.app
 首次啟動時點擊允許「照片」存取即可直讀 iCloud 照片圖庫（也可加 `--demo` 先用內建示範圖體驗）。
 
 #### Linux（Ubuntu 24.04 / 26.04 · GNOME Shell 46–50 Wayland）
+- **Release 發行包（推薦一般使用者）**：前往 [GitHub Releases](https://github.com/hank1224/LuminaDesk/releases) 下載 `LuminaDesk-vX.Y.Z-linux-gnome.tar.gz`，解壓後執行 `./install.sh && bash ~/.local/share/luminadesk/platforms/linux/scripts/start_linux.sh`（免 `git`，裝完可刪除下載資料夾）。
+- **原始碼安裝**：
 ```bash
 git clone https://github.com/hank1224/LuminaDesk.git
 cd LuminaDesk
 bash platforms/linux/scripts/install_linux.sh
 bash platforms/linux/scripts/start_linux.sh
 ```
-點擊 GNOME 頂部狀態列的 LuminaDesk 圖示即可開啟原生深色 GTK4 設定視窗，自由配置多螢幕模式、相片來源與液態玻璃風格。
+點擊 GNOME 頂部狀態列的 LuminaDesk 圖示即可開啟原生深色 GTK4 設定視窗，自由配置多螢幕模式、相片來源與液態玻璃風格；若採雙系統唯讀掛載 Windows NTFS iCloud 相片庫，請先於 Windows 端完成離線下載前置（見 [docs/platform-linux.md](docs/platform-linux.md#雙系統讀取-windows-icloud-ntfs-相片庫必要前置)）。
 
 </details>
 

@@ -10,7 +10,7 @@ Features:
 - Async Nominatim reverse geocoding with persistent ~1.1 km local grid cache.
 - Single-slot background FramePrefetcher for near-instant Next Photo switches.
 - Control channel via lightweight command queue directory (%LOCALAPPDATA%\\LuminaDesk\\cache\\ctrl)
-  for zero-dependency cross-process IPC with luminadesk-win.exe.
+  for zero-dependency cross-process IPC with gpu_shell.py.
 """
 from __future__ import annotations
 
@@ -51,6 +51,14 @@ except ImportError:
 
 LOG = logging.getLogger("luminadesk.gallery")
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT / "core") not in sys.path:
+    sys.path.insert(0, str(ROOT / "core"))
+
+import collector_win as col  # noqa: E402
+from collage_core import (  # noqa: E402
+    WIN_CLOUD_PLACEHOLDER_MASK,
+    build_library_health,
+)
 DESIGN_W, DESIGN_H = 480, 944
 IMAGE_EXTS = {".heic", ".heif", ".jpg", ".jpeg", ".png", ".webp", ".avif"}
 VIDEO_EXTS = {".mov", ".mp4", ".m4v"}
@@ -798,9 +806,17 @@ def extract_video_metadata(
 # Decoding + Display P3 Detection + Apple HDR Gain Map Extraction (pillow-heif)
 # ---------------------------------------------------------------------------
 
+def is_win_cloud_placeholder(st: os.stat_result) -> bool:
+    """Return True if a Windows file is a Cloud Filter placeholder not yet hydrated locally."""
+    attrs = getattr(st, "st_file_attributes", 0)
+    return bool(attrs & WIN_CLOUD_PLACEHOLDER_MASK)
+
+
 def is_readable_media(path: Path) -> bool:
     try:
         st = path.stat()
+        if is_win_cloud_placeholder(st):
+            return False
         if st.st_size < MIN_FILE_BYTES:
             return False
         with path.open("rb") as f:
@@ -915,6 +931,100 @@ def hamming(a: int, b: int) -> int:
 # Media Library (NO deduplication — keeps every photo and video)
 # ---------------------------------------------------------------------------
 
+def _scan_dir_entries_win(
+    source_dir: Path,
+    *,
+    bad_paths: set[str] | None = None,
+    max_entries: int | None = None,
+) -> tuple[list[dict], list[dict], int, int, int, bool]:
+    """Fast scandir walk that skips Windows Cloud Filter placeholders without triggering hydration."""
+    photos: list[dict] = []
+    videos: list[dict] = []
+    cloud_placeholders = 0
+    heic_count = 0
+    jpg_count = 0
+    seen = 0
+    truncated = False
+    skip_set = bad_paths or set()
+    stack: list[Path] = [Path(source_dir)]
+
+    while stack:
+        cur_dir = stack.pop()
+        try:
+            with os.scandir(cur_dir) as it:
+                for entry in it:
+                    fname = entry.name
+                    if fname.startswith(".") or fname.startswith("._"):
+                        continue
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(Path(entry.path))
+                            continue
+                        if not entry.is_file(follow_symlinks=False):
+                            continue
+                    except OSError:
+                        continue
+
+                    ext = Path(fname).suffix.lower()
+                    if ext not in IMAGE_EXTS and ext not in VIDEO_EXTS:
+                        continue
+
+                    seen += 1
+                    if max_entries is not None and seen > max_entries:
+                        truncated = True
+                        return photos, videos, cloud_placeholders, heic_count, jpg_count, truncated
+
+                    full = entry.path
+                    if full in skip_set:
+                        continue
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if is_win_cloud_placeholder(st):
+                        cloud_placeholders += 1
+                        continue
+                    if ext in IMAGE_EXTS:
+                        photos.append(dict(path=full, kind="photo", name=fname))
+                        if ext in (".heic", ".heif"):
+                            heic_count += 1
+                        elif ext in (".jpg", ".jpeg"):
+                            jpg_count += 1
+                    elif ext in VIDEO_EXTS:
+                        videos.append(dict(path=full, kind="video", name=fname))
+        except OSError:
+            continue
+
+    return photos, videos, cloud_placeholders, heic_count, jpg_count, truncated
+
+
+def inspect_library_folder(source_dir: Path, max_entries: int = 50000) -> dict:
+    """Fast read-only folder health probe for Settings UI (never triggers iCloud downloads)."""
+    p = Path(source_dir)
+    if not p.is_dir():
+        return build_library_health(
+            str(p),
+            folder_exists=False,
+            using_demo_fallback=True,
+            platform_hint="windows",
+        )
+    photos, videos, cloud_n, heic_n, jpg_n, truncated = _scan_dir_entries_win(
+        p, max_entries=max_entries,
+    )
+    return build_library_health(
+        str(p),
+        folder_exists=True,
+        local_photos=len(photos),
+        local_videos=len(videos),
+        cloud_placeholders=cloud_n,
+        heic_count=heic_n,
+        jpg_count=jpg_n,
+        using_demo_fallback=(len(photos) == 0 and len(videos) == 0),
+        platform_hint="windows",
+        truncated=truncated,
+    )
+
+
 class MediaLibrary:
     def __init__(self):
         self.photos: list[dict] = []
@@ -923,28 +1033,99 @@ class MediaLibrary:
         self.video_bag: list[int] = []
         self.bad_paths: set[str] = set()
         self.source_dir: Path | None = None
+        self.configured_source_dir: Path | None = None
+        self.cloud_placeholder_count: int = 0
+        self.heic_count: int = 0
+        self.jpg_count: int = 0
+        self.using_demo_fallback: bool = False
+        self.last_scan_mono: float = 0.0
+        self.last_health: dict | None = None
+        self._warned_sig: tuple | None = None
 
-    def scan(self, source_dir: Path) -> None:
-        photos: list[dict] = []
-        videos: list[dict] = []
-        for dirpath, _dirnames, filenames in os.walk(source_dir):
-            for fname in filenames:
-                if fname.startswith(".") or fname.startswith("._"):
-                    continue
-                ext = Path(fname).suffix.lower()
-                full = os.path.join(dirpath, fname)
-                if full in self.bad_paths:
-                    continue
-                if ext in IMAGE_EXTS:
-                    photos.append(dict(path=full, kind="photo", name=fname))
-                elif ext in VIDEO_EXTS:
-                    videos.append(dict(path=full, kind="video", name=fname))
+    def has_usable_media(self) -> bool:
+        return any(e["path"] not in self.bad_paths for e in self.photos) or any(
+            e["path"] not in self.bad_paths for e in self.videos
+        )
+
+    def scan(
+        self,
+        source_dir: Path,
+        *,
+        fallback_demo_dir: Path | None = None,
+        cache: Path | None = None,
+        clear_bad_paths: bool = False,
+    ) -> dict:
+        src = Path(source_dir)
+        if clear_bad_paths or (self.configured_source_dir is not None and self.configured_source_dir != src):
+            self.bad_paths.clear()
+        folder_exists = src.is_dir()
+        if folder_exists:
+            photos, videos, cloud_n, heic_n, jpg_n, _ = _scan_dir_entries_win(src, bad_paths=self.bad_paths)
+        else:
+            photos, videos, cloud_n, heic_n, jpg_n = [], [], 0, 0, 0
+
+        local_photo_n = len(photos)
+        local_video_n = len(videos)
+        using_fallback = False
+        effective_dir = src
+
+        if (
+            local_photo_n == 0
+            and local_video_n == 0
+            and fallback_demo_dir is not None
+            and Path(fallback_demo_dir).is_dir()
+        ):
+            fb = Path(fallback_demo_dir).resolve()
+            if not folder_exists or fb != src.resolve():
+                fb_photos, fb_videos, _, _, _, _ = _scan_dir_entries_win(fb)
+                if fb_photos or fb_videos:
+                    photos = fb_photos
+                    videos = fb_videos
+                    effective_dir = fb
+                    using_fallback = True
+
         self.photos = photos
         self.videos = videos
-        self.source_dir = source_dir
+        self.source_dir = effective_dir
+        self.configured_source_dir = src
+        self.cloud_placeholder_count = cloud_n
+        self.heic_count = heic_n
+        self.jpg_count = jpg_n
+        self.using_demo_fallback = using_fallback
+        self.last_scan_mono = time.monotonic()
         self._refill_photos()
         self._refill_videos()
-        LOG.info("Indexed %d photos + %d videos from %s", len(photos), len(videos), source_dir)
+
+        health = build_library_health(
+            str(src),
+            folder_exists=folder_exists,
+            local_photos=local_photo_n,
+            local_videos=local_video_n,
+            cloud_placeholders=cloud_n,
+            heic_count=heic_n,
+            jpg_count=jpg_n,
+            using_demo_fallback=using_fallback,
+            platform_hint="windows",
+        )
+        self.last_health = health
+        if cache is not None:
+            try:
+                atomic_write(Path(cache) / "library_health.json", json.dumps(health, ensure_ascii=False, indent=2) + "\n")
+            except OSError:
+                pass
+
+        LOG.info(
+            "Indexed %d local photos (%d HEIC) + %d videos from %s (cloud_placeholders=%d fallback=%s)",
+            local_photo_n, heic_n, local_video_n, src, cloud_n, using_fallback,
+        )
+        warn_sig = (str(src), cloud_n > 0, using_fallback, tuple(health["warnings"]))
+        if health["warnings"] and warn_sig != self._warned_sig:
+            self._warned_sig = warn_sig
+            for w in health["warnings"]:
+                LOG.warning("Library health: %s", w)
+        elif not health["warnings"]:
+            self._warned_sig = None
+        return health
 
     def _refill_photos(self) -> None:
         self.photo_bag = list(range(len(self.photos)))
@@ -1917,11 +2098,13 @@ def run_daemon(
     cache: Path,
     once: bool = False,
     get_paused_monitors=None,
+    config_dir: Path | None = None,
 ) -> None:
     cache.mkdir(parents=True, exist_ok=True)
     ctrl_dir = cache / "ctrl"
     ctrl_dir.mkdir(parents=True, exist_ok=True)
-    settings_path = root / "config" / "settings.json"
+    cfg_dir = col.resolve_config_dir(root, config_dir)
+    settings_path = cfg_dir / "settings.json"
     geocoder = ReverseGeocoder(cache / "geocode_cache.json")
     lib = MediaLibrary()
 
@@ -1959,7 +2142,7 @@ def run_daemon(
         return _cb
 
     last_settings_mt = 0.0
-    settings = read_json(settings_path) or {}
+    settings = col.load_settings(root, cfg_dir)
     monitors = query_all_monitors()
     modes = resolve_monitor_modes(settings, monitors)
 
@@ -2144,19 +2327,38 @@ def run_daemon(
         src = Path(raw_src)
         if not src.is_absolute():
             src = (root / src).resolve()
-        if not src.is_dir():
-            LOG.warning("Source directory not found: %s", src)
-            if once:
-                raise RuntimeError(f"Source directory not found: {src}")
-            time.sleep(5)
-            prev_tick = time.monotonic()
-            continue
+        demo_dir = (root / "assets" / "demo" / "photos").resolve()
 
-        if lib.source_dir != src or (not lib.photos and not lib.videos):
-            lib.scan(src)
+        if not src.is_dir() and once:
+            LOG.warning("Source directory not found: %s", src)
+            raise RuntimeError(f"Source directory not found: {src}")
+
+        now = time.monotonic()
+        periodic_recovery = (lib.cloud_placeholder_count > 0 or lib.using_demo_fallback) and (now - lib.last_scan_mono) >= 60.0
+        need_rescan = (
+            lib.configured_source_dir != src
+            or not lib.has_usable_media()
+            or periodic_recovery
+        )
+        if need_rescan:
+            was_fallback = lib.using_demo_fallback
+            lib.scan(src, fallback_demo_dir=demo_dir, cache=cache, clear_bad_paths=periodic_recovery)
+            if was_fallback and not lib.using_demo_fallback:
+                LOG.info("Local media is now available in %s; switching back from demo fallback.", src)
+                for pf_inst in prefetchers.values():
+                    with pf_inst._lock:
+                        pf_inst._ready = None
+                for m in monitors:
+                    if modes.get(m["connector"]) != "off":
+                        scheduler.trigger_now(m["connector"])
+            if not lib.photos and not lib.videos:
+                if once:
+                    raise RuntimeError(f"No readable photos or videos found in: {src}")
+                time.sleep(5)
+                prev_tick = time.monotonic()
+                continue
 
         interval = max(15.0, float(pf_cfg.get("interval_seconds", 600)))
-        now = time.monotonic()
         dt_sec = max(0.0, now - prev_tick)
         prev_tick = now
 
@@ -2244,17 +2446,20 @@ def run_daemon(
 def main() -> int:
     p = argparse.ArgumentParser(description="LuminaDesk Windows Gallery Engine")
     p.add_argument("--root", type=Path, default=ROOT)
-    p.add_argument("--cache", type=Path, default=default_cache_dir())
+    p.add_argument("--config-dir", type=Path, default=None)
+    p.add_argument("--cache", type=Path, default=None)
     group = p.add_mutually_exclusive_group()
     group.add_argument("--once", action="store_true", help="Generate one frame bundle and exit")
     group.add_argument("--next", action="store_true", help="Advance running daemon to next group")
     args = p.parse_args()
 
+    root_res = args.root.resolve()
+    cache_res = col.resolve_cache_dir(root_res, args.cache)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     try:
         if args.next:
-            return send_control(args.cache, "next")
-        run_daemon(args.root.resolve(), args.cache, once=args.once)
+            return send_control(cache_res, "next")
+        run_daemon(root_res, cache_res, once=args.once, config_dir=args.config_dir)
         return 0
     except Exception as err:
         LOG.error("%s", err)

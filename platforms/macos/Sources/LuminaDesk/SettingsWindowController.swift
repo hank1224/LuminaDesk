@@ -76,8 +76,12 @@ public final class SettingsWindowController: NSWindowController {
     private let boomerangCheck = NSButton(checkboxWithTitle: "Loop short clips & Live Photos silently", target: nil, action: nil)
     private let boomerangSlider = NSSlider(value: 5, minValue: 1, maxValue: 15, target: nil, action: nil)
     private let boomerangLabel = NSTextField(labelWithString: "<= 5s")
-    private let preferLocalCheck = NSButton(checkboxWithTitle: "Only download full originals for photos already on this Mac", target: nil, action: nil)
     private let allowCardClicksCheck = NSButton(checkboxWithTitle: "Allow clicking photo cards on desktop", target: nil, action: nil)
+
+    // macOS-only iCloud & Media Quality controls (isolated in dedicated card)
+    private let icloudHintLabel = NSTextField(labelWithString: "Applies when Photo Source is set to Apple Photos Library (iCloud).")
+    private let icloudPhotoPopup = NSPopUpButton()
+    private let icloudVideoPopup = NSPopUpButton()
 
     private var weightSliders: [NSSlider] = []
     private var weightPctLabels: [NSTextField] = []
@@ -351,10 +355,12 @@ public final class SettingsWindowController: NSWindowController {
         cMon.addArrangedSubview(syncRow)
         syncRow.widthAnchor.constraint(equalTo: cMon.widthAnchor, constant: -32).isActive = true
 
-        // ---- Card 2: Photo Library, Videos & Cloud Storage ----
-        let cGal = makeCard("Photo Library, Videos & Cloud Storage")
+        // ---- Card 2: Photo Source & Videos (Cross-Platform) ----
+        let cGal = makeCard("Photo Source & Videos")
 
         sourcePopup.addItems(withTitles: ["Apple Photos Library (iCloud)", "Built-in Sample Photos", "Custom Folder"])
+        sourcePopup.target = self
+        sourcePopup.action = #selector(sourcePopupChanged)
         addLabeledRow(
             to: cGal,
             label: "Photo Source",
@@ -437,16 +443,39 @@ public final class SettingsWindowController: NSWindowController {
 
         addCheckRow(
             to: cGal,
-            check: preferLocalCheck,
-            helpTitle: "Full Originals & HDR Trade-Off",
-            helpBody: "For everyday use, the difference in SSD wear and storage is usually small with either option.\n\n• Off (default): Downloads full original files as needed so every photo displays its complete true-to-life HDR highlights and full camera details (lens, aperture, shutter, ISO). Trade-off: uses more temporary disk cache and network data for photos that were only in iCloud.\n• On: All your photos still appear as crisp screen-sized images, but full originals are only fetched for photos already saved on this Mac. Useful if you are tight on disk space, on a metered connection, or prefer fewer extra SSD writes."
-        )
-
-        addCheckRow(
-            to: cGal,
             check: allowCardClicksCheck,
             helpTitle: "Clickable Desktop Photo Cards",
             helpBody: "• On (default): Clicking any photo card selects it to view its date, location, and camera details without hiding your open windows to reveal the desktop.\n• Off: Leaves the photo area completely click-through, which is handy if you keep desktop files placed over that side of the screen."
+        )
+
+        // ---- Card 3: iCloud Photos & Media Quality (macOS Exclusive) ----
+        let cCloud = makeCard("iCloud Photos & Media Quality (macOS)")
+        icloudHintLabel.font = .systemFont(ofSize: 11.5)
+        icloudHintLabel.textColor = .secondaryLabelColor
+        cCloud.addArrangedSubview(icloudHintLabel)
+
+        icloudPhotoPopup.addItems(withTitles: [
+            "Download full originals (HDR + EXIF · default)",
+            "Use screen-sized cache only (save data & SSD)",
+        ])
+        addLabeledRow(
+            to: cCloud,
+            label: "iCloud Photo Quality",
+            control: icloudPhotoPopup,
+            helpTitle: "iCloud Photo Originals vs Cache",
+            helpBody: "For everyday use, the difference in SSD wear and storage is usually small with either option.\n\n• Download full originals (default): Downloads full original files as needed so every photo displays complete HDR highlights, full camera details (lens, aperture, shutter, ISO), and the ORIGINAL badge. Trade-off: uses more temporary Photos cache and network data for iCloud-only photos.\n• Use screen-sized cache only: Still shows crisp screen-sized photos, but skips downloading full originals for iCloud-only photos (marked CACHED on the HUD). Useful on metered connections or tight disk space."
+        )
+
+        icloudVideoPopup.addItems(withTitles: [
+            "Stream 720p preview (fast, plays once · default)",
+            "Download full original video (full quality & HDR, loops locally)",
+        ])
+        addLabeledRow(
+            to: cCloud,
+            label: "iCloud Video Playback",
+            control: icloudVideoPopup,
+            helpTitle: "iCloud Video Streaming vs Full Original",
+            helpBody: "Controls how iCloud-only videos (not yet stored on this Mac) are played:\n\n• Stream 720p preview (default): Starts quickly with low data use, displays the STREAM badge in balanced SDR colors, plays once, then returns to the still preview with a Replay Video button.\n• Download full original video: Shows the still preview first while downloading the full original file in the background (progress shown as DL % on the HUD). Switching photos cancels any unfinished download immediately. Once ready, it switches to the ORIGINAL badge, supports native HDR on HDR displays, and loops seamlessly from local cache.\n\nTrade-off: Original videos can be large (100–500 MB+); pairing with a 3–10 min Max Video Length is recommended."
         )
 
         // ---- Card 3: Collage Photo Count (1–6 Photos) ----
@@ -616,8 +645,10 @@ public final class SettingsWindowController: NSWindowController {
         boomerangSlider.doubleValue = round(max(1, min(15, settings.photoFrame.boomerangMaxSeconds)))
         boomerangLabel.stringValue = "<= \(Int(boomerangSlider.doubleValue))s"
 
-        preferLocalCheck.state = settings.photoFrame.preferLocalCloudAssets ? .on : .off
         allowCardClicksCheck.state = settings.photoFrame.allowCardClicks ? .on : .off
+        icloudPhotoPopup.selectItem(at: settings.photoFrame.preferLocalCloudAssets ? 1 : 0)
+        icloudVideoPopup.selectItem(at: settings.photoFrame.icloudVideoMode.lowercased() == "original" ? 1 : 0)
+        updateICloudControlsEnabled()
 
         let ws = settings.photoFrame.countWeights
         for i in 0..<6 {
@@ -711,6 +742,19 @@ public final class SettingsWindowController: NSWindowController {
         self.helpPopover = pop
     }
 
+    @objc private func sourcePopupChanged() {
+        updateICloudControlsEnabled()
+    }
+
+    private func updateICloudControlsEnabled() {
+        let isPhotosLib = (sourcePopup.indexOfSelectedItem == 0)
+        icloudPhotoPopup.isEnabled = isPhotosLib
+        icloudVideoPopup.isEnabled = isPhotosLib
+        icloudHintLabel.stringValue = isPhotosLib
+            ? "Applies when Photo Source is set to Apple Photos Library (iCloud)."
+            : "Only used when Photo Source is Apple Photos Library (iCloud)."
+    }
+
     @objc private func videoChanceChanged() {
         videoChanceSlider.doubleValue = round(videoChanceSlider.doubleValue)
         videoChanceLabel.stringValue = "\(Int(videoChanceSlider.doubleValue))%"
@@ -760,6 +804,7 @@ public final class SettingsWindowController: NSWindowController {
                 self.updateAuthLabel()
                 self.settings.photoFrame.sourceMode = "photos_library"
                 self.sourcePopup.selectItem(at: 0)
+                self.updateICloudControlsEnabled()
                 self.onApply(self.settings, true)
             }
         }
@@ -774,6 +819,7 @@ public final class SettingsWindowController: NSWindowController {
             settings.photoFrame.sourceMode = "folder"
             settings.photoFrame.sourceDir = url.path
             sourcePopup.selectItem(at: 2)
+            updateICloudControlsEnabled()
         }
     }
 
@@ -835,7 +881,8 @@ public final class SettingsWindowController: NSWindowController {
         settings.photoFrame.maxVideoDurationSeconds = [180, 600, 1800, 0][max(0, maxVidPopup.indexOfSelectedItem)]
         settings.photoFrame.boomerangEnabled = (boomerangCheck.state == .on)
         settings.photoFrame.boomerangMaxSeconds = max(1, min(15, boomerangSlider.doubleValue.rounded()))
-        settings.photoFrame.preferLocalCloudAssets = (preferLocalCheck.state == .on)
+        settings.photoFrame.preferLocalCloudAssets = (icloudPhotoPopup.indexOfSelectedItem == 1)
+        settings.photoFrame.icloudVideoMode = (icloudVideoPopup.indexOfSelectedItem == 1) ? "original" : "stream"
         settings.photoFrame.allowCardClicks = (allowCardClicksCheck.state == .on)
         settings.photoFrame.countWeights = rawWeights
 

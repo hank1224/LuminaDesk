@@ -26,6 +26,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -54,6 +55,32 @@ LOG = logging.getLogger("luminadesk.collector.linux")
 def default_cache_dir() -> Path:
     base = os.environ.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
     return Path(base) / "luminadesk"
+
+
+def default_install_dir() -> Path:
+    base = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
+    return Path(base) / "luminadesk"
+
+
+def default_config_dir() -> Path:
+    base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return Path(base) / "luminadesk"
+
+
+def resolve_config_dir(root: Path = ROOT, config_dir: Path | None = None) -> Path:
+    """Resolve user config directory cleanly across standalone install, dev checkout, and tests."""
+    if config_dir is not None:
+        return Path(config_dir).expanduser().resolve()
+    env_cfg = os.environ.get("LUMINADESK_CONFIG_DIR", "").strip()
+    if env_cfg:
+        return Path(env_cfg).expanduser().resolve()
+    root_res = Path(root).expanduser().resolve()
+    xdg_cfg = default_config_dir()
+    if root_res == default_install_dir().resolve():
+        return xdg_cfg
+    if root_res == ROOT.resolve() and (xdg_cfg / "settings.json").is_file():
+        return xdg_cfg
+    return root_res / "config"
 
 
 def read_text(path: Path | str) -> str:
@@ -102,8 +129,9 @@ def command(args: list[str], timeout: float = 2.0, strip: bool = True) -> str:
         return ""
 
 
-def load_settings(root: Path = ROOT) -> dict:
-    cfg_path = root / "config" / "settings.json"
+def load_settings(root: Path = ROOT, config_dir: Path | None = None) -> dict:
+    cfg_dir = resolve_config_dir(root, config_dir)
+    cfg_path = cfg_dir / "settings.json"
     s = read_json(cfg_path)
     if not isinstance(s, dict):
         example_path = root / "config" / "settings.example.json"
@@ -516,10 +544,22 @@ def friendly_player_name(raw_player: str) -> str:
     return mapping.get(base, base.capitalize())
 
 
+_PLAYERCTL_WARNED = False
+
+
 def sample_music(settings: dict) -> dict:
+    global _PLAYERCTL_WARNED
     empty = dict(status="No player", title="No music playing", artist="", album="", player="")
     if not settings.get("enabled", True):
         return dict(empty, status="Disabled")
+    if not shutil.which("playerctl"):
+        if not _PLAYERCTL_WARNED:
+            LOG.warning(
+                "playerctl not found; MPRIS music telemetry disabled until installed "
+                "(apt: playerctl | dnf: playerctl | pacman: playerctl)"
+            )
+            _PLAYERCTL_WARNED = True
+        return dict(empty, status="Unavailable")
     players = [
         p for p in command(["playerctl", "--list-all"]).splitlines()[:10]
         if p and "luminadesk" not in p.lower() and "wwe" not in p.lower()
@@ -748,8 +788,17 @@ def valid_weather_cache(value) -> dict | None:
     return out
 
 
-def fetch_weather(root: Path, settings: dict, cache: Path, previous: dict | None) -> dict | None:
-    keys = read_json(root / "config" / "api_keys.json", {}) or {}
+def fetch_weather(
+    root: Path,
+    settings: dict,
+    cache: Path,
+    previous: dict | None,
+    config_dir: Path | None = None,
+) -> dict | None:
+    cfg_dir = resolve_config_dir(root, config_dir)
+    keys = read_json(cfg_dir / "api_keys.json")
+    if not isinstance(keys, dict):
+        keys = read_json(root / "config" / "api_keys.json", {}) or {}
     weather = None
 
     if keys.get("cwa_api_key"):
@@ -846,10 +895,11 @@ def date_labels() -> dict:
     )
 
 
-def run(root: Path, cache: Path, once: bool = False) -> dict:
+def run(root: Path, cache: Path, once: bool = False, config_dir: Path | None = None) -> dict:
     cache.mkdir(mode=0o700, parents=True, exist_ok=True)
-    settings_path = root / "config" / "settings.json"
-    settings = load_settings(root)
+    cfg_dir = resolve_config_dir(root, config_dir)
+    settings_path = cfg_dir / "settings.json"
+    settings = load_settings(root, config_dir=cfg_dir)
     last_mtime = settings_path.stat().st_mtime if settings_path.is_file() else 0.0
 
     lock_f = (cache / "collector.lock").open("a")
@@ -889,7 +939,7 @@ def run(root: Path, cache: Path, once: bool = False) -> dict:
             time.sleep(0.15)
             weather_cfg = settings.get("weather") or {"enabled": True}
             if weather_cfg.get("enabled", True) and weather is None:
-                weather = fetch_weather(root, weather_cfg, cache, weather)
+                weather = fetch_weather(root, weather_cfg, cache, weather, config_dir=cfg_dir)
             track = sample_music(settings.get("music") or {"enabled": True})
             music_updated_at = time.time()
 
@@ -926,7 +976,7 @@ def run(root: Path, cache: Path, once: bool = False) -> dict:
                 w_cfg = settings.get("weather") or {"enabled": True, "refresh_seconds": 120}
                 m_cfg = settings.get("music") or {"enabled": True, "refresh_seconds": 2}
                 if not once and w_cfg.get("enabled", True) and tick >= next_weather and weather_fut is None:
-                    weather_fut = executor.submit(fetch_weather, root, w_cfg, cache, weather)
+                    weather_fut = executor.submit(fetch_weather, root, w_cfg, cache, weather, cfg_dir)
                     next_weather = tick + max(30, int(w_cfg.get("refresh_seconds", 120)))
                 if not once and m_cfg.get("enabled", True) and tick >= next_music and music_fut is None:
                     music_fut = executor.submit(sample_music, m_cfg)
@@ -978,12 +1028,13 @@ def run(root: Path, cache: Path, once: bool = False) -> dict:
 def main() -> int:
     p = argparse.ArgumentParser(description="LuminaDesk Linux Telemetry Collector")
     p.add_argument("--root", type=Path, default=ROOT)
+    p.add_argument("--config-dir", type=Path, default=None)
     p.add_argument("--cache", type=Path, default=default_cache_dir())
     p.add_argument("--once", action="store_true", help="Sample once, write state.json, and exit")
     args = p.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     try:
-        run(args.root.resolve(), args.cache, once=args.once)
+        run(args.root.resolve(), args.cache, once=args.once, config_dir=args.config_dir)
         return 0
     except Exception as err:
         LOG.error("%s", err)
