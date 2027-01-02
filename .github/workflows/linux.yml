@@ -50,6 +50,7 @@ jobs:
           bash -n platforms/linux/scripts/install_linux.sh
           bash -n platforms/linux/scripts/start_linux.sh
           bash -n platforms/linux/scripts/uninstall_linux.sh
+          bash -n platforms/linux/scripts/pack_release_linux.sh
 
       - name: Run Linux unit & standalone install/uninstall tests
         run: python3 -m pytest tests/test_linux.py -v

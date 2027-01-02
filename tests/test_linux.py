@@ -18,6 +18,7 @@ Enforces docs/hdr-sdr-spec.md and docs/architecture.md invariants on Linux:
 from __future__ import annotations
 
 import array
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -25,6 +26,7 @@ import py_compile
 import shutil
 import subprocess
 import sys
+import tarfile
 import time
 
 from PIL import Image
@@ -668,3 +670,97 @@ def test_standalone_install_decoupled_from_repo_and_uninstall(tmp_path):
     )
     assert r_purge.returncode == 0
     assert not conf_dir.exists()
+
+
+def test_pack_release_linux_tarball_extract_and_install(tmp_path):
+    """Verify pack_release_linux.sh creates a clean portable tarball that installs & uninstalls standalone."""
+    out_dir = tmp_path / "dist"
+    pack_sh = ROOT / "platforms" / "linux" / "scripts" / "pack_release_linux.sh"
+    r_pack = subprocess.run(
+        ["bash", str(pack_sh), "--version", "v0.0.0-test", "--out-dir", str(out_dir)],
+        capture_output=True, text=True, check=False,
+    )
+    assert r_pack.returncode == 0, f"pack_release_linux.sh failed:\n{r_pack.stderr}"
+
+    archive = out_dir / "LuminaDesk-v0.0.0-test-linux-gnome.tar.gz"
+    sha_file = out_dir / "LuminaDesk-v0.0.0-test-linux-gnome.tar.gz.sha256"
+    assert archive.is_file() and sha_file.is_file()
+    # Lightweight portable tarball (~2.5-3 MB, must never bloat with demo.gif or fonts)
+    assert archive.stat().st_size < 6 * 1024 * 1024
+
+    expected_sha = sha_file.read_text(encoding="utf-8").strip().split()[0]
+    actual_sha = hashlib.sha256(archive.read_bytes()).hexdigest()
+    assert actual_sha == expected_sha
+
+    with tarfile.open(archive, "r:gz") as tf:
+        names = tf.getnames()
+    assert "LuminaDesk-v0.0.0-test-linux-gnome/install.sh" in names
+    assert "LuminaDesk-v0.0.0-test-linux-gnome/uninstall.sh" in names
+    assert "LuminaDesk-v0.0.0-test-linux-gnome/platforms/linux/gnome-extension/luminadesk@local/extension.js" in names
+    # Never leak personal configs, bytecode, or unrelated platform artifacts
+    for n in names:
+        assert not n.endswith("config/settings.json")
+        assert not n.endswith("config/api_keys.json")
+        assert "__pycache__" not in n
+        assert "demo.gif" not in n
+
+    # Extract to a separate directory and run top-level ./install.sh -> collector --once -> ./uninstall.sh --purge
+    extract_dir = tmp_path / "extracted"
+    extract_dir.mkdir()
+    with tarfile.open(archive, "r:gz") as tf:
+        tf.extractall(extract_dir, filter="data")
+
+    pkg_root = extract_dir / "LuminaDesk-v0.0.0-test-linux-gnome"
+    fake_home = tmp_path / "rel_home"
+    xdg_data = fake_home / ".local" / "share"
+    xdg_cfg = fake_home / ".config"
+    xdg_cache = fake_home / ".cache"
+    xdg_run = tmp_path / "rel_run"
+    for d in (fake_home, xdg_data, xdg_cfg, xdg_cache, xdg_run):
+        d.mkdir(parents=True, exist_ok=True)
+
+    env = dict(os.environ)
+    env.update({
+        "HOME": str(fake_home),
+        "XDG_DATA_HOME": str(xdg_data),
+        "XDG_CONFIG_HOME": str(xdg_cfg),
+        "XDG_CACHE_HOME": str(xdg_cache),
+        "XDG_RUNTIME_DIR": str(xdg_run),
+        "GSETTINGS_BACKEND": "memory",
+        "DBUS_SESSION_BUS_ADDRESS": "",
+    })
+
+    r_in = subprocess.run(["bash", str(pkg_root / "install.sh"), "--no-systemd"], env=env, capture_output=True, text=True, check=False)
+    assert r_in.returncode == 0, f"Tarball install.sh failed:\n{r_in.stderr}"
+
+    install_dir = xdg_data / "luminadesk"
+    conf_dir = xdg_cfg / "luminadesk"
+    assert (install_dir / "platforms" / "linux" / "core" / "collector_linux.py").is_file()
+    assert (conf_dir / "settings.json").is_file()
+
+    # Delete extracted folder before running installed collector to prove zero dependency on extract dir
+    shutil.rmtree(pkg_root)
+
+    cfg_data = json.loads((conf_dir / "settings.json").read_text(encoding="utf-8"))
+    cfg_data.setdefault("weather", {})["enabled"] = False
+    (conf_dir / "settings.json").write_text(json.dumps(cfg_data, indent=2) + "\n", encoding="utf-8")
+
+    r_col = subprocess.run(
+        [
+            sys.executable,
+            str(install_dir / "platforms" / "linux" / "core" / "collector_linux.py"),
+            "--root", str(install_dir),
+            "--config-dir", str(conf_dir),
+            "--cache", str(xdg_cache / "luminadesk"),
+            "--once",
+        ],
+        env=env, capture_output=True, text=True, check=False,
+    )
+    assert r_col.returncode == 0, f"Installed collector failed after deleting extracted tarball:\n{r_col.stderr}"
+
+    r_un = subprocess.run(
+        ["bash", str(install_dir / "platforms" / "linux" / "scripts" / "uninstall_linux.sh"), "--no-systemd", "--purge"],
+        env=env, capture_output=True, text=True, check=False,
+    )
+    assert r_un.returncode == 0
+    assert not install_dir.exists() and not conf_dir.exists()

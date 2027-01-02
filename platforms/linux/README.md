@@ -72,11 +72,35 @@ journalctl --user -b /usr/bin/gnome-shell -p warning --no-pager -n 30
 
 ---
 
-## v1.0 正式封裝評估（`.deb` vs `extensions.gnome.org`）
+## GitHub Release 發佈方式（跨發行版精簡獨立安裝包）
 
-| 方案 | 優點 | 限制與結論 |
-| :--- | :--- | :--- |
-| **Debian / Ubuntu `.deb` 套件（v1.0 主力建議）** | 可於 `DEBIAN/control` 直接宣告 `Depends:`（`python3-pil`, `python3-gi`, `gir1.2-gtk-4.0`, `gir1.2-adw-1`, `ffmpeg`, `mpv`）與 `Recommends:`（`libheif1`, `playerctl`），單一 `apt install ./luminadesk_*.deb` 完成依賴解析與 `/usr/share/luminadesk` + `/usr/lib/systemd/user` 乾淨佈署，並由 GitHub Actions 自動建置。 | 僅涵蓋 Debian/Ubuntu 家族（Fedora / Arch 沿用獨立安裝腳本或社群 RPM / AUR）；系統層級擴充需將 UUID 自 `@local` 升級為正式網域 UUID（如 `luminadesk@hank1224.github.io`）。 |
-| **GNOME Extensions (`extensions.gnome.org`, EGO)** | 可直接透過 GNOME Extension Manager 一鍵安裝／更新前端擴充。 | EGO **僅能發佈 JS 擴充本身**，無法打包或自動安裝 Python 背景服務、`systemd --user` 單元、`ffmpeg`、`mpv` 與 `libheif1`；且 EGO 審核嚴格限制 `session-modes: ["unlock-dialog"]`、外部指令呼叫與私密 `_backgroundGroup` 掛載。故不適合作為唯一發佈管道，待 v1.0 後端透過套件庫獨立發佈後再評估是否拆分上架。 |
+Linux 版本採**輕量跨發行版獨立安裝包（Portable Tarball）**隨 GitHub Release 一併發佈，不額外封裝 `.deb` / `.rpm` 或上架 `extensions.gnome.org`（直接沿用發行版原生 GTK4 / FFmpeg / mpv，無肥大容器 Runtime，一套檔案涵蓋 Ubuntu / Debian / Fedora / Arch）：
+
+### 產出 Release 壓縮檔與 SHA-256
+
+```bash
+bash platforms/linux/scripts/pack_release_linux.sh --version v1.0.0
+```
+
+會於 `dist/`（已加入 `.gitignore`）輸出：
+- `LuminaDesk-v1.0.0-linux-gnome.tar.gz`（約 2.5–3 MB，僅含 Linux 執行檔、GNOME 擴充、示範圖、授權與外層 `./install.sh` / `./uninstall.sh` 入口，**絕不含**本機 `settings.json` / `api_keys.json`）
+- `LuminaDesk-v1.0.0-linux-gnome.tar.gz.sha256`（可彙整進 Release 附件 `SHA256SUMS.txt`）
+
+### Release 頁面建議呈現版型（備用範本）
+
+```markdown
+| 平台 | 系統需求 | 下載檔案 | 安裝方式 |
+| :--- | :--- | :--- | :--- |
+| **Windows 11** | 24H2 / 26H2+（Smart App Control） | `LuminaDesk-vX.Y.Z-windows.zip` | 解壓執行安裝腳本（官方簽章 Python 3.12） |
+| **macOS** | macOS 14+ / 26+（Apple Silicon） | `LuminaDesk-vX.Y.Z-macos-arm64.dmg` | 拖曳至 Applications 啟動 |
+| **Linux** | GNOME Shell 46–50 Wayland（Ubuntu / Fedora / Arch） | `LuminaDesk-vX.Y.Z-linux-gnome.tar.gz` | 解壓執行 `./install.sh`（獨立安裝，免 `git`） |
+```
+
+搭配展開區塊附上 Ubuntu / Fedora / Arch 系統依賴與兩行安裝指令：
+```bash
+tar -xzf LuminaDesk-vX.Y.Z-linux-gnome.tar.gz
+cd LuminaDesk-vX.Y.Z-linux-gnome
+./install.sh && bash ~/.local/share/luminadesk/platforms/linux/scripts/start_linux.sh
+```
 
 完整三平台共享資料契約請參考 [docs/architecture.md](../../docs/architecture.md) 與 [docs/hdr-sdr-spec.md](../../docs/hdr-sdr-spec.md)。
