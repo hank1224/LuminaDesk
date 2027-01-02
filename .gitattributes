@@ -9,3 +9,4 @@
 # Exclude README-only preview media from source archives (keep assets/demo/photos/ for --demo mode)
 assets/demo/demo.gif export-ignore
 assets/demo/preview_*.png export-ignore
+assets/demo/guide_*.png export-ignore

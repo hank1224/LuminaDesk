@@ -10,7 +10,7 @@ Features:
 - Async Nominatim reverse geocoding with persistent ~1.1 km local grid cache.
 - Single-slot background FramePrefetcher for near-instant Next Photo switches.
 - Control channel via lightweight command queue directory (%LOCALAPPDATA%\\LuminaDesk\\cache\\ctrl)
-  for zero-dependency cross-process IPC with luminadesk-win.exe.
+  for zero-dependency cross-process IPC with gpu_shell.py.
 """
 from __future__ import annotations
 

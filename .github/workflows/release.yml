@@ -28,10 +28,10 @@ jobs:
       RELEASE_VERSION: ${{ inputs.version || github.ref_name }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -57,7 +57,7 @@ jobs:
           powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\pack_release_windows.ps1 -Version $ver -OutDir dist
 
       - name: Upload Windows release artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-windows
           path: |
@@ -72,7 +72,7 @@ jobs:
       RELEASE_VERSION: ${{ inputs.version || github.ref_name }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Linux runtime & test dependencies
         run: |
@@ -100,7 +100,7 @@ jobs:
           bash platforms/linux/scripts/pack_release_linux.sh --version "${RELEASE_VERSION}" --out-dir dist
 
       - name: Upload Linux release artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-linux
           path: |
@@ -115,7 +115,7 @@ jobs:
       RELEASE_VERSION: ${{ inputs.version || github.ref_name }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Print macOS toolchain info
         run: |
@@ -156,7 +156,7 @@ jobs:
           test "${PLIST_VER}" = "${EXPECTED_VER}"
 
       - name: Upload macOS release artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-macos
           path: |
@@ -176,7 +176,7 @@ jobs:
       IS_DRAFT: ${{ github.event_name == 'workflow_dispatch' && inputs.draft == false && 'false' || 'true' }}
     steps:
       - name: Download all platform artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: release-assets
           merge-multiple: true
@@ -243,9 +243,10 @@ jobs:
         run: |
           ASSETS=(release-assets/LuminaDesk-* release-assets/SHA256SUMS.txt)
           if gh release view "${RELEASE_VERSION}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            echo "Updating existing release ${RELEASE_VERSION}..."
+            echo "Updating existing release ${RELEASE_VERSION} to target ${GITHUB_SHA}..."
             gh release edit "${RELEASE_VERSION}" \
               --repo "${GITHUB_REPOSITORY}" \
+              --target "${GITHUB_SHA}" \
               --title "LuminaDesk ${RELEASE_VERSION}" \
               --notes-file release_notes.md
             gh release upload "${RELEASE_VERSION}" "${ASSETS[@]}" \

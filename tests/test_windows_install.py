@@ -610,3 +610,84 @@ def test_icloud_jpeg_only_and_combined_placeholder_scenarios(tmp_path):
             k32.SetFileAttributesW(str(p), 0x80)
 
 
+def test_collector_win_hot_reloads_settings_without_restart(tmp_path):
+    """Updating settings.json (e.g. toggling weather off) must hot-reload in collector_win.run()."""
+    import threading
+    import time
+
+    cfg_dir = tmp_path / "config"
+    cache_dir = tmp_path / "cache"
+    cfg_dir.mkdir()
+    cache_dir.mkdir()
+
+    base = col.read_json(ROOT / "config" / "settings.example.json")
+    base["weather"]["enabled"] = True
+    settings_path = cfg_dir / "settings.json"
+    settings_path.write_text(json.dumps(base, indent=2) + "\n", encoding="utf-8")
+    # Seed valid weather cache so test runs offline without waiting on Open-Meteo
+    (cache_dir / "weather.json").write_text(
+        json.dumps(
+            {
+                "temperature": 22.0,
+                "feels": 21.5,
+                "humidity": 65.0,
+                "rain": 0.0,
+                "wind": 2.0,
+                "description": "Clear",
+                "fetched_at": time.time(),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Run collector in a thread with a short loop stop via monkeypatched time.sleep? Better: run --once before & after,
+    # AND test live mtime hot-reload using a subprocess that runs for ~2.5s while we toggle weather.enabled -> False.
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            str(ROOT / "core" / "collector_win.py"),
+            "--root",
+            str(ROOT),
+            "--config-dir",
+            str(cfg_dir),
+            "--cache",
+            str(cache_dir),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        state_path = cache_dir / "state.json"
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline and not state_path.is_file():
+            time.sleep(0.1)
+        assert state_path.is_file()
+        st1 = json.loads(state_path.read_text(encoding="utf-8"))
+        assert st1["weather"] is not None
+
+        # Toggle weather.enabled -> False (ensure mtime advances)
+        time.sleep(0.05)
+        base["weather"]["enabled"] = False
+        settings_path.write_text(json.dumps(base, indent=2) + "\n", encoding="utf-8")
+        os.utime(settings_path, (time.time() + 2.0, time.time() + 2.0))
+
+        # Wait up to 4s for hot-reloaded state.json to reflect weather == None
+        reloaded = False
+        deadline2 = time.monotonic() + 4.5
+        while time.monotonic() < deadline2:
+            st2 = col.read_json(state_path)
+            if isinstance(st2, dict) and st2.get("weather") is None:
+                reloaded = True
+                break
+            time.sleep(0.15)
+        assert reloaded, "collector_win.py did not hot-reload weather.enabled=False from settings.json"
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+
+

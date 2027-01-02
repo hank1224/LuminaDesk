@@ -3,12 +3,12 @@
 
 Samples CPU (GetSystemTimes 1s delta), RAM (GlobalMemoryStatusEx),
 NVIDIA GPU/VRAM/Temp (direct nvml.dll via ctypes, nvidia-smi fallback),
-CPU Temp (safe HWiNFO64 Shared Memory — NEVER WinRing0),
+CPU Temp (WHQL-signed PawnIO bridge / HWiNFO64 Shared Memory / driverless CPU Clock GHz — NEVER WinRing0),
 Network rx/tx (iphlpapi.dll GetIfTable2 64-bit counters),
 and Taiwan CWA + MOENV + Open-Meteo weather/AQI/UV/sunrise/sunset.
 
 All network calls execute asynchronously on a ThreadPoolExecutor.
-Writes state.json atomically to %LOCALAPPDATA%\\LuminaDesk\\cache\\state.json.
+Writes state.json atomically to %LOCALAPPDATA%\\LuminaDesk\\cache\\state.json and hot-reloads settings.json.
 """
 from __future__ import annotations
 
@@ -1077,7 +1077,9 @@ def date_labels() -> dict:
 
 def run(root: Path, cache: Path, once: bool = False, config_dir: Path | None = None) -> None:
     cfg_dir = resolve_config_dir(root, config_dir)
+    settings_path = cfg_dir / "settings.json"
     settings = load_settings(root, cfg_dir)
+    last_settings_mtime = settings_path.stat().st_mtime if settings_path.is_file() else 0.0
     cache.mkdir(parents=True, exist_ok=True)
     cpu = CPU()
     net = Network(settings.get("network", {}).get("interface", "auto"))
@@ -1110,6 +1112,22 @@ def run(root: Path, cache: Path, once: bool = False, config_dir: Path | None = N
         try:
             while not stopped:
                 tick = time.monotonic()
+                if not once and settings_path.is_file():
+                    try:
+                        mt = settings_path.stat().st_mtime
+                    except OSError:
+                        mt = last_settings_mtime
+                    if mt != last_settings_mtime:
+                        last_settings_mtime = mt
+                        new_s = read_json(settings_path)
+                        if isinstance(new_s, dict):
+                            settings = new_s
+                            net = Network(settings.get("network", {}).get("interface", "auto"))
+                            temp.close()
+                            temp = CPUTemperature(settings.get("temperature", {}).get("provider", "auto"), cache_dir=cache)
+                            alert_cfg = settings.get("alerts", {})
+                            alerts = {k: AlertState(alert_cfg.get(k, {})) for k in ("cpu", "ram", "temperature")}
+                            next_weather = 0.0
                 if weather_future is not None and weather_future.done():
                     try:
                         weather = weather_future.result()
@@ -1136,7 +1154,7 @@ def run(root: Path, cache: Path, once: bool = False, config_dir: Path | None = N
                     temperature=alerts["temperature"].update(temperature["celsius"], tick),
                 )
                 now = time.time()
-                # Note: Music Now Playing is populated natively via WinRT SMTC inside luminadesk-win.exe
+                # Note: Music Now Playing is populated natively via WinRT SMTC inside gpu_shell.py
                 snapshot = dict(
                     updated_at=now,
                     clock=date_labels(),

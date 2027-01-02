@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - "core/**"
+      - "config/*.example.json"
       - "scripts/**"
       - "assets/shaders/luminadesk.hlsl"
       - "assets/pawnio/**"
@@ -16,6 +17,7 @@ on:
   pull_request:
     paths:
       - "core/**"
+      - "config/*.example.json"
       - "scripts/**"
       - "assets/shaders/luminadesk.hlsl"
       - "assets/pawnio/**"
@@ -31,10 +33,10 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
